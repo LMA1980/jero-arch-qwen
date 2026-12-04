@@ -3,13 +3,20 @@
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
 
-use crate::common::{
-    bounds_err, embed_token, even_head_dim, is_supported_quant, project_lm_head, project_required,
-    read_required_1d_f32, read_required_matrix_f32, rmsnorm_standard, run_decode_with,
-    run_prefill_with_hidden,
+use crate::cache::{
+    CachedMlaLayer, MlaCacheDims, QwenCacheSpec, QwenLayerCache, QwenModelCache,
+    get_or_build_model_cache,
 };
-use crate::kernels_compat::{apply_rope, mla_absorbed_attention};
-use crate::qwen3_moe::{MoeLayerConfig, run_layer_moe_or_dense_ffn};
+use crate::common::{
+    DenseAttnLayerSpec, PrefillInput, QwenDecodeScratch, bounds_err, embed_prefill_chunk,
+    embed_token_into, ensure_quant_supported, even_head_dim, is_supported_quant,
+    matvec_prequant_any, project_lm_head, project_required, resolve_tensor,
+    validate_prefill_bounds,
+};
+use crate::kernels_compat::{
+    PreQuantBuffers, apply_rope, mla_absorbed_attention, prepare_prequant_for_views, rmsnorm,
+};
+use crate::qwen3_moe::{MoeLayerConfig, MoeScratch, run_layer_moe_or_dense_ffn_cached};
 
 /// Multi-Head Latent Attention (`MLA`) projection geometry for `deepseek2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,11 +211,13 @@ fn project_mla_queries(
     recipe: &DeepSeek2Recipe,
     layer: usize,
     norm_hidden: &[f32],
-    d_nope: usize,
-    d_r: usize,
+    mla_cache: &CachedMlaLayer,
+    prequant: &mut PreQuantBuffers,
     weights: &dyn ModelWeights,
 ) -> Result<(Vec<f32>, Vec<f32>), K3Error> {
     let n_heads = recipe.n_heads;
+    let d_nope = recipe.mla.qk_nope_head_dim;
+    let d_r = even_head_dim(recipe.mla.qk_rope_head_dim);
     if let Some(q_rank) = recipe.mla.q_lora_rank {
         if q_rank == 0 {
             return Err(K3Error::CapabilityMismatch {
@@ -220,15 +229,17 @@ fn project_mla_queries(
         if weights.contains_tensor(&q_a_name) {
             let q_latent =
                 project_required(weights, &q_a_name, &[], norm_hidden, q_rank, "deepseek2")?;
-            let q_norm_w = read_required_1d_f32(
-                weights,
-                &format!("blk.{layer}.attn_q_a_norm.weight"),
-                &[],
-                q_rank,
-                "deepseek2",
-            )?;
+            let q_norm_w = mla_cache.q_a_norm.as_deref().ok_or_else(|| {
+                bounds_err(
+                    &format!("blk.{layer}.attn_q_a_norm.weight"),
+                    0,
+                    0,
+                    0,
+                    "missing cached attn_q_a_norm.weight",
+                )
+            })?;
             let mut q_normed = vec![0.0_f32; q_rank];
-            rmsnorm_standard(&mut q_normed, &q_latent, &q_norm_w, recipe.rms_eps)?;
+            rmsnorm(&mut q_normed, &q_latent, q_norm_w, recipe.rms_eps)?;
             let q_full = project_required(
                 weights,
                 &format!("blk.{layer}.attn_q_b.weight"),
@@ -247,21 +258,29 @@ fn project_mla_queries(
         }
     }
 
-    let q_nope = project_required(
-        weights,
-        &format!("blk.{layer}.attn_q.weight"),
-        &[],
+    let nope_view = resolve_tensor(weights, &format!("blk.{layer}.attn_q.weight"), &[])?;
+    let rotary_view = resolve_tensor(weights, &format!("blk.{layer}.attn_q_rope.weight"), &[])?;
+    ensure_quant_supported("deepseek2", &nope_view)?;
+    ensure_quant_supported("deepseek2", &rotary_view)?;
+    let (has_q8k, has_q8_0) =
+        prepare_prequant_for_views(norm_hidden, &[&nope_view, &rotary_view], prequant)?;
+    let mut q_nope = vec![0.0_f32; n_heads * d_nope];
+    let mut q_rotary = vec![0.0_f32; n_heads * d_r];
+    matvec_prequant_any(
+        &mut q_nope,
+        &nope_view,
         norm_hidden,
-        n_heads * d_nope,
-        "deepseek2",
+        prequant,
+        has_q8k,
+        has_q8_0,
     )?;
-    let q_rotary = project_required(
-        weights,
-        &format!("blk.{layer}.attn_q_rope.weight"),
-        &[],
+    matvec_prequant_any(
+        &mut q_rotary,
+        &rotary_view,
         norm_hidden,
-        n_heads * d_r,
-        "deepseek2",
+        prequant,
+        has_q8k,
+        has_q8_0,
     )?;
     Ok((q_nope, q_rotary))
 }
@@ -272,6 +291,7 @@ fn project_mla_kv_latent(
     pos: usize,
     seq_len: usize,
     norm_hidden: &[f32],
+    mla_cache: &CachedMlaLayer,
     weights: &dyn ModelWeights,
 ) -> Result<(Vec<f32>, Vec<f32>), K3Error> {
     let d_c = recipe.mla.kv_lora_rank;
@@ -285,18 +305,11 @@ fn project_mla_kv_latent(
         latent_dim,
         "deepseek2",
     )?;
-    let kv_a_norm_w = read_required_1d_f32(
-        weights,
-        &format!("blk.{layer}.attn_kv_a_norm.weight"),
-        &[],
-        d_c,
-        "deepseek2",
-    )?;
     let mut c_kv = vec![0.0_f32; d_c];
-    rmsnorm_standard(
+    rmsnorm(
         &mut c_kv,
         &kv_compressed[..d_c],
-        &kv_a_norm_w,
+        &mla_cache.kv_a_norm,
         recipe.rms_eps,
     )?;
     let mut k_rope = kv_compressed[d_c..latent_dim].to_vec();
@@ -310,12 +323,17 @@ fn project_mla_kv_latent(
     Ok((c_kv, k_rope))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cached MLA sublayer takes model recipe, layer index, range, cache, scratch, and KV"
+)]
 fn run_deepseek2_mla_sublayer(
     recipe: &DeepSeek2Recipe,
     layer: usize,
     pos: usize,
     seq_len: usize,
-    hidden: &mut [f32],
+    layer_cache: &QwenLayerCache,
+    scratch: &mut QwenDecodeScratch,
     layer_kv: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
@@ -340,18 +358,30 @@ fn run_deepseek2_mla_sublayer(
         ));
     }
 
-    let attn_norm_w = read_required_1d_f32(
-        weights,
-        &format!("blk.{layer}.attn_norm.weight"),
-        &[&format!("model.layers.{layer}.input_layernorm.weight")],
-        hidden_dim,
-        "deepseek2",
+    let mla_cache = layer_cache.mla.as_ref().ok_or_else(|| {
+        bounds_err(
+            "mla_cache",
+            0,
+            0,
+            0,
+            "missing cached DeepSeek2 MLA layer tensors",
+        )
+    })?;
+    rmsnorm(
+        &mut scratch.norm_hidden,
+        &scratch.hidden,
+        &layer_cache.attn_norm,
+        recipe.rms_eps,
     )?;
-    let mut norm_hidden = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut norm_hidden, hidden, &attn_norm_w, recipe.rms_eps)?;
 
-    let (q_nope, mut q_rotary) =
-        project_mla_queries(recipe, layer, &norm_hidden, d_nope, d_r, weights)?;
+    let (q_nope, mut q_rotary) = project_mla_queries(
+        recipe,
+        layer,
+        &scratch.norm_hidden,
+        mla_cache,
+        &mut scratch.prequant,
+        weights,
+    )?;
     apply_rope(
         &mut q_rotary,
         d_r,
@@ -360,21 +390,14 @@ fn run_deepseek2_mla_sublayer(
         recipe.rope_theta,
     )?;
 
-    let (c_kv, k_rope) = project_mla_kv_latent(recipe, layer, pos, seq_len, &norm_hidden, weights)?;
-
-    let k_up_proj = read_required_matrix_f32(
+    let (c_kv, k_rope) = project_mla_kv_latent(
+        recipe,
+        layer,
+        pos,
+        seq_len,
+        &scratch.norm_hidden,
+        mla_cache,
         weights,
-        &format!("blk.{layer}.attn_w_uk.weight"),
-        &[],
-        n_heads * d_nope * d_c,
-        "deepseek2",
-    )?;
-    let v_up_proj = read_required_matrix_f32(
-        weights,
-        &format!("blk.{layer}.attn_w_uv.weight"),
-        &[],
-        n_heads * d_v * d_c,
-        "deepseek2",
     )?;
 
     let capacity_slots = layer_kv.len() / latent_dim;
@@ -390,8 +413,8 @@ fn run_deepseek2_mla_sublayer(
         &q_nope,
         &q_rotary,
         &layer_kv[..active_len * latent_dim],
-        &k_up_proj,
-        &v_up_proj,
+        &mla_cache.k_up_proj,
+        &mla_cache.v_up_proj,
         n_heads,
         d_c,
         d_nope,
@@ -408,21 +431,13 @@ fn run_deepseek2_mla_sublayer(
         hidden_dim,
         "deepseek2",
     )?;
-    for (h, &r) in hidden.iter_mut().zip(proj_attn.iter()) {
+    for (h, &r) in scratch.hidden.iter_mut().zip(proj_attn.iter()) {
         *h += r;
     }
     Ok(())
 }
 
-fn execute_deepseek2_token_with_hidden(
-    recipe: &DeepSeek2Recipe,
-    mut hidden: Vec<f32>,
-    pos: usize,
-    seq_len: usize,
-    kv_cache: &mut [f32],
-    logits: &mut [f32],
-    weights: &dyn ModelWeights,
-) -> Result<(), K3Error> {
+fn validate_deepseek2_spec(recipe: &DeepSeek2Recipe) -> Result<(), K3Error> {
     if recipe.num_layers == 0
         || recipe.hidden_dim == 0
         || recipe.n_heads == 0
@@ -438,19 +453,55 @@ fn execute_deepseek2_token_with_hidden(
             reason: "DeepSeek2Recipe contains zero or non-finite geometry parameters".to_owned(),
         });
     }
-    if hidden.len() != recipe.hidden_dim {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: "deepseek2".to_owned(),
-            reason: format!(
-                "layer-0 hidden length {} does not match hidden_dim {}",
-                hidden.len(),
-                recipe.hidden_dim
-            ),
-        });
-    }
+    Ok(())
+}
 
+fn deepseek2_cache_spec(recipe: &DeepSeek2Recipe) -> QwenCacheSpec {
+    QwenCacheSpec {
+        arch: "deepseek2",
+        num_layers: recipe.num_layers,
+        hidden_dim: recipe.hidden_dim,
+        n_heads_q: recipe.n_heads,
+        n_heads_kv: recipe.n_heads,
+        head_dim: recipe.mla.qk_nope_head_dim + recipe.mla.qk_rope_head_dim,
+        use_qkv_bias: false,
+        use_qk_norm: false,
+        qwen35_full_interval: None,
+        num_experts: Some(recipe.num_experts),
+        mla: Some(MlaCacheDims::from_config(recipe.n_heads, &recipe.mla)),
+    }
+}
+
+fn deepseek2_scratch_spec(recipe: &DeepSeek2Recipe) -> DenseAttnLayerSpec {
+    DenseAttnLayerSpec {
+        hidden_dim: recipe.hidden_dim,
+        ffn_dim: recipe.ffn_dim,
+        n_heads_q: recipe.n_heads,
+        n_heads_kv: recipe.n_heads,
+        head_dim: recipe.mla.qk_nope_head_dim + recipe.mla.qk_rope_head_dim,
+        rms_eps: recipe.rms_eps,
+        rope_theta: recipe.rope_theta,
+        use_qkv_bias: false,
+        use_qk_norm: false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-token MLA+MoE loop shares model cache and reusable scratch buffers"
+)]
+fn execute_deepseek2_token_cached(
+    recipe: &DeepSeek2Recipe,
+    pos: usize,
+    seq_len: usize,
+    cache: &QwenModelCache,
+    scratch: &mut QwenDecodeScratch,
+    moe_scratch: &mut MoeScratch,
+    kv_cache: &mut [f32],
+    logits_out: Option<&mut [f32]>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
     let layers = recipe.num_layers;
-    let hidden_dim = recipe.hidden_dim;
     let eps = recipe.rms_eps;
     let layer_stride = kv_cache.len() / layers;
     let moe_cfg = Some(MoeLayerConfig {
@@ -462,43 +513,50 @@ fn execute_deepseek2_token_with_hidden(
 
     for layer in 0..layers {
         let layer_kv = &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride];
-        run_deepseek2_mla_sublayer(recipe, layer, pos, seq_len, &mut hidden, layer_kv, weights)?;
-
-        let ffn_norm_w = read_required_1d_f32(
-            weights,
-            &format!("blk.{layer}.ffn_norm.weight"),
-            &[&format!(
-                "model.layers.{layer}.post_attention_layernorm.weight"
-            )],
-            hidden_dim,
-            "deepseek2",
-        )?;
-        let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-        rmsnorm_standard(&mut norm_ffn_in, &hidden, &ffn_norm_w, eps)?;
-
-        let ffn_out = run_layer_moe_or_dense_ffn(
+        let layer_cache = &cache.layers[layer];
+        run_deepseek2_mla_sublayer(
+            recipe,
             layer,
-            hidden_dim,
+            pos,
+            seq_len,
+            layer_cache,
+            scratch,
+            layer_kv,
+            weights,
+        )?;
+
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &layer_cache.ffn_norm,
+            eps,
+        )?;
+        run_layer_moe_or_dense_ffn_cached(
+            layer,
             recipe.ffn_dim,
             moe_cfg,
-            &norm_ffn_in,
+            layer_cache.exp_probs_bias.as_deref(),
+            scratch,
+            moe_scratch,
             weights,
         )?;
-        for (h, &r) in hidden.iter_mut().zip(ffn_out.iter()) {
+        for (h, &r) in scratch.hidden.iter_mut().zip(scratch.ffn_out.iter()) {
             *h += r;
         }
     }
 
-    let out_norm_w = read_required_1d_f32(
-        weights,
-        "output_norm.weight",
-        &["model.norm.weight"],
-        hidden_dim,
-        "deepseek2",
-    )?;
-    let mut normed_final = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut normed_final, &hidden, &out_norm_w, eps)?;
-    project_lm_head(weights, &normed_final, logits)
+    if let Some(logits) = logits_out
+        && !logits.is_empty()
+    {
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &cache.output_norm,
+            eps,
+        )?;
+        project_lm_head(weights, &scratch.norm_hidden, logits)?;
+    }
+    Ok(())
 }
 
 impl ArchRecipe for DeepSeek2Recipe {
@@ -519,15 +577,61 @@ impl ArchRecipe for DeepSeek2Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        run_prefill_with_hidden(
-            ctx,
-            "deepseek2",
-            self.hidden_dim,
-            weights,
-            |hidden, pos, seq_len, kv, logits| {
-                execute_deepseek2_token_with_hidden(self, hidden, pos, seq_len, kv, logits, weights)
-            },
-        )
+        validate_deepseek2_spec(self)?;
+        let hidden_dim = self.hidden_dim;
+        let prompt = ctx
+            .jump_forward_tokens()
+            .unwrap_or_else(|| ctx.prompt_tokens())
+            .to_vec();
+        let bounds = validate_prefill_bounds(ctx, "deepseek2", hidden_dim)?;
+        let (soft_owned, num_soft) = (bounds.soft_embeds.map(<[f32]>::to_vec), bounds.num_soft);
+        let start_pos = bounds.start_pos;
+        let seq_end = bounds.seq_end;
+        let total_new = num_soft + prompt.len();
+
+        let cache = get_or_build_model_cache(deepseek2_cache_spec(self), weights)?;
+        let mut scratch = QwenDecodeScratch::new(deepseek2_scratch_spec(self));
+        let mut moe_scratch = MoeScratch::new(hidden_dim, self.expert_ffn_dim, self.num_experts);
+
+        let compute_logits = ctx.compute_logits();
+        let mut final_logits = if compute_logits {
+            vec![0.0_f32; ctx.logits().len()]
+        } else {
+            Vec::new()
+        };
+
+        for step_idx in 0..total_new {
+            embed_prefill_chunk(
+                &mut scratch.hidden,
+                PrefillInput {
+                    soft_embeds: soft_owned.as_deref(),
+                    num_soft,
+                    prompt: &prompt,
+                },
+                step_idx,
+                1,
+                hidden_dim,
+                weights,
+            )?;
+            let is_last = step_idx + 1 == total_new;
+            execute_deepseek2_token_cached(
+                self,
+                start_pos + step_idx,
+                seq_end,
+                &cache,
+                &mut scratch,
+                &mut moe_scratch,
+                ctx.kv_cache_mut(),
+                (is_last && compute_logits).then_some(&mut final_logits[..]),
+                weights,
+            )?;
+        }
+
+        if compute_logits {
+            ctx.logits_mut().copy_from_slice(&final_logits);
+        }
+        ctx.advance_position(total_new)?;
+        Ok(())
     }
 
     fn decode_step(
@@ -535,9 +639,33 @@ impl ArchRecipe for DeepSeek2Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        run_decode_with(ctx, "deepseek2", |tok, pos, kv, logits| {
-            let hidden = embed_token(tok, self.hidden_dim, weights)?;
-            execute_deepseek2_token_with_hidden(self, hidden, pos, pos + 1, kv, logits, weights)
-        })
+        validate_deepseek2_spec(self)?;
+        let tok = ctx
+            .decode_token()
+            .ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "deepseek2".to_owned(),
+                reason: "decode_step called without a staged decode token".to_owned(),
+            })?;
+        let pos = ctx.position();
+        let cache = get_or_build_model_cache(deepseek2_cache_spec(self), weights)?;
+        let mut scratch = QwenDecodeScratch::new(deepseek2_scratch_spec(self));
+        let mut moe_scratch =
+            MoeScratch::new(self.hidden_dim, self.expert_ffn_dim, self.num_experts);
+        embed_token_into(tok, &mut scratch.hidden, weights)?;
+        let mut step_logits = vec![0.0_f32; ctx.logits().len()];
+        execute_deepseek2_token_cached(
+            self,
+            pos,
+            pos + 1,
+            &cache,
+            &mut scratch,
+            &mut moe_scratch,
+            ctx.kv_cache_mut(),
+            Some(&mut step_logits[..]),
+            weights,
+        )?;
+        ctx.logits_mut().copy_from_slice(&step_logits);
+        ctx.advance_position(1)?;
+        Ok(())
     }
 }

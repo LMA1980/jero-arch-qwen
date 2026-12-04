@@ -11,6 +11,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod cache;
 pub mod common;
 pub mod deepseek2_mla;
 pub mod embedding;

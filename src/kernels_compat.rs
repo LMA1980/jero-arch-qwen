@@ -5,11 +5,14 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    BaselineKernel, VectorKernel, apply_rope_inplace, dequantize_token_row, dot_product_f32_scalar,
-    gated_deltanet_step_f32, gqa_causal_attention_f32, mla_absorbed_attention_f32,
-    pool_and_l2_normalize_f32, swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_i2_s, vec_dot_iq4_nl,
-    vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1, vec_dot_q5_0, vec_dot_q5_1,
-    vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    AttentionMaskConfig, BaselineKernel, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS,
+    QuantizedInputQ8_0, QuantizedInputQ8K, VectorKernel, apply_rope_inplace, dequantize_token_row,
+    gated_deltanet_step_f32, gqa_causal_attention_f32, gqa_causal_attention_prefill_f32,
+    matmul_quant_parallel, matvec_prequant_i2_s, matvec_prequant_q4_0, matvec_prequant_q4_k,
+    matvec_prequant_q5_0, matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0,
+    mla_absorbed_attention_f32, pool_and_l2_normalize_f32, swiglu_f32, vec_dot_bf16, vec_dot_f16,
+    vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1,
+    vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 
 /// Returns `true` when `quant` is supported by the active Qwen / `DeepSeek2` backend.
@@ -45,7 +48,7 @@ pub(crate) const fn is_supported_quant(quant: QuantType) -> bool {
 pub(crate) fn dot_product_f32(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(feature = "with-kernels")]
     {
-        dot_product_f32_scalar(a, b)
+        BaselineKernel::new().dot_product_f32(a, b)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -574,6 +577,236 @@ pub(crate) fn dequantize_row(
                 other,
             )),
         }
+    }
+}
+
+#[cfg(feature = "with-kernels")]
+#[derive(Debug)]
+pub(crate) struct PreQuantBuffers {
+    q8k: QuantizedInputQ8K,
+    q8_0: QuantizedInputQ8_0,
+}
+
+#[cfg(not(feature = "with-kernels"))]
+#[derive(Debug)]
+pub(crate) struct PreQuantBuffers;
+
+impl PreQuantBuffers {
+    pub(crate) fn with_capacity(max_cols: usize) -> Self {
+        #[cfg(feature = "with-kernels")]
+        {
+            Self {
+                q8k: QuantizedInputQ8K::with_capacity_elements(max_cols),
+                q8_0: QuantizedInputQ8_0::with_capacity_elements(max_cols),
+            }
+        }
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            let _ = max_cols;
+            Self
+        }
+    }
+}
+
+#[cfg(feature = "with-kernels")]
+const fn needs_q8k_prequant(quant: QuantType) -> bool {
+    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+}
+
+#[cfg(feature = "with-kernels")]
+const fn needs_q8_0_prequant(quant: QuantType) -> bool {
+    matches!(
+        quant,
+        QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 | QuantType::I2_S
+    )
+}
+
+#[cfg_attr(
+    not(feature = "with-kernels"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "with-kernels feature path returns K3Error on invalid input lengths"
+    )
+)]
+pub(crate) fn prepare_prequant_for_views(
+    input: &[f32],
+    views: &[&TensorView<'_>],
+    bufs: &mut PreQuantBuffers,
+) -> Result<(bool, bool), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        let want_q8k = input.len() % Q8_K_BLOCK_ELEMENTS == 0
+            && views.iter().any(|v| needs_q8k_prequant(v.quant()));
+        if want_q8k {
+            bufs.q8k.quantize_into(input)?;
+        }
+        let want_q8_0 = input.len() % Q8_0_BLOCK_ELEMENTS == 0
+            && views.iter().any(|v| needs_q8_0_prequant(v.quant()));
+        if want_q8_0 {
+            bufs.q8_0.quantize_into(input)?;
+        }
+        Ok((want_q8k, want_q8_0))
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = (input, views, bufs);
+        Ok((false, false))
+    }
+}
+
+pub(crate) fn try_matvec_prequant(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    bufs: &PreQuantBuffers,
+    has_q8k: bool,
+    has_q8_0: bool,
+) -> Option<Result<(), K3Error>> {
+    #[cfg(feature = "with-kernels")]
+    {
+        match weights.quant() {
+            QuantType::Q4_K_M if has_q8k => Some(matvec_prequant_q4_k(out, weights, &bufs.q8k)),
+            QuantType::Q5_K if has_q8k => Some(matvec_prequant_q5_k(out, weights, &bufs.q8k)),
+            QuantType::Q6_K if has_q8k => Some(matvec_prequant_q6_k(out, weights, &bufs.q8k)),
+            QuantType::Q8_0 if has_q8_0 => Some(matvec_prequant_q8_0(out, weights, &bufs.q8_0)),
+            QuantType::Q4_0 if has_q8_0 => Some(matvec_prequant_q4_0(out, weights, &bufs.q8_0)),
+            QuantType::Q5_0 if has_q8_0 => Some(matvec_prequant_q5_0(out, weights, &bufs.q8_0)),
+            QuantType::I2_S if has_q8_0 => Some(matvec_prequant_i2_s(out, weights, &bufs.q8_0)),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = (out, weights, bufs, has_q8k, has_q8_0);
+        None
+    }
+}
+
+#[cfg_attr(
+    not(feature = "with-kernels"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "with-kernels feature path forwards matmul_quant_parallel Result"
+    )
+)]
+pub(crate) fn try_matmul_quant_parallel(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    m: usize,
+) -> Result<bool, K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_quant_parallel(out, weights, inputs, m)?;
+        Ok(true)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = (out, weights, inputs, m);
+        Ok(false)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched GQA causal prefill wrapper mirrors jero_kernels_rvv::gqa_causal_attention_prefill_f32"
+)]
+pub(crate) fn gqa_causal_attention_prefill(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    m: usize,
+    n_heads_q: usize,
+    n_heads_kv: usize,
+    head_dim: usize,
+    start_pos: usize,
+    total_seq_len: usize,
+    scale: f32,
+    scores_scratch: &mut Vec<f32>,
+) -> Result<(), K3Error> {
+    if scores_scratch.len() < total_seq_len {
+        scores_scratch.resize(total_seq_len, 0.0_f32);
+    }
+    #[cfg(feature = "with-kernels")]
+    {
+        let mask_cfg = AttentionMaskConfig::causal(start_pos, scale);
+        gqa_causal_attention_prefill_f32(
+            out,
+            q,
+            k_cache,
+            v_cache,
+            m,
+            n_heads_q,
+            n_heads_kv,
+            head_dim,
+            total_seq_len,
+            mask_cfg,
+            scores_scratch,
+        )
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        if n_heads_q == 0 || n_heads_kv == 0 || head_dim == 0 || n_heads_q % n_heads_kv != 0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "gqa".to_owned(),
+                reason: "invalid GQA head geometry".to_owned(),
+            });
+        }
+        let q_dim = n_heads_q * head_dim;
+        let kv_dim = n_heads_kv * head_dim;
+        if m == 0
+            || out.len() != m * q_dim
+            || q.len() != m * q_dim
+            || start_pos + m > total_seq_len
+            || k_cache.len() < total_seq_len * kv_dim
+            || v_cache.len() < total_seq_len * kv_dim
+        {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "gqa_kv_cache".to_owned(),
+                offset: 0,
+                byte_len: size_of_val(out),
+                buffer_len: size_of_val(k_cache),
+                reason: "batched GQA buffer lengths mismatch dimensions".to_owned(),
+            });
+        }
+        let group = n_heads_q / n_heads_kv;
+        for t in 0..m {
+            let active = start_pos + t + 1;
+            let q_tok = &q[t * q_dim..(t + 1) * q_dim];
+            let out_tok = &mut out[t * q_dim..(t + 1) * q_dim];
+            let scores = &mut scores_scratch[..active];
+            for q_h in 0..n_heads_q {
+                let kv_h = q_h / group;
+                let q_vec = &q_tok[q_h * head_dim..(q_h + 1) * head_dim];
+                for (k_t, score) in scores.iter_mut().enumerate() {
+                    let k_vec = &k_cache
+                        [k_t * kv_dim + kv_h * head_dim..k_t * kv_dim + (kv_h + 1) * head_dim];
+                    *score = dot_product_f32(q_vec, k_vec) * scale;
+                }
+                let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum_e = 0.0_f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - max_s).exp();
+                    sum_e += *s;
+                }
+                let inv = if sum_e > 0.0 && sum_e.is_finite() {
+                    1.0_f32 / sum_e
+                } else {
+                    0.0
+                };
+                let out_h = &mut out_tok[q_h * head_dim..(q_h + 1) * head_dim];
+                out_h.fill(0.0);
+                for (k_t, &s) in scores.iter().enumerate() {
+                    let p = s * inv;
+                    let v_vec = &v_cache
+                        [k_t * kv_dim + kv_h * head_dim..k_t * kv_dim + (kv_h + 1) * head_dim];
+                    for (dst, &val) in out_h.iter_mut().zip(v_vec.iter()) {
+                        *dst += p * val;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 

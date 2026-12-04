@@ -1416,3 +1416,224 @@ fn test_q8_0_quantized_embedding_and_matvec() {
     let row = embed_token(1, 32, &w).expect("Q8_0 token row lookup succeeds");
     assert!(row.iter().all(|&v| (v - 1.0).abs() < 1e-5));
 }
+
+#[test]
+fn test_qwen2_and_qwen3_batched_prefill_matches_sequential_parity() {
+    for is_qwen3 in [false, true] {
+        let w = build_qwen_dense_weights(8, 16, 16, is_qwen3);
+        let tokens = [1_u32, 4, 7, 11];
+        let mut logits_batched = vec![0.0_f32; 16];
+        let mut kv_batched = vec![0.0_f32; 2 * 8 * 8];
+        let mut logits_seq = vec![0.0_f32; 16];
+        let mut kv_seq = vec![0.0_f32; 2 * 8 * 8];
+
+        if is_qwen3 {
+            let mut r = Qwen3Recipe::new();
+            r.num_layers = 1;
+            r.hidden_dim = 8;
+            r.ffn_dim = 16;
+            r.n_heads_q = 2;
+            r.n_heads_kv = 2;
+            r.head_dim = 4;
+            r.vocab_size = 16;
+
+            let mut ctx_b =
+                ExecutionContext::new(&tokens, 8, &mut logits_batched, &mut kv_batched).unwrap();
+            r.prefill_step(&mut ctx_b, &w)
+                .expect("qwen3 batched prefill");
+            ctx_b.prepare_decode(5).unwrap();
+            r.decode_step(&mut ctx_b, &w)
+                .expect("qwen3 post-batch decode");
+
+            for (idx, &tok) in tokens.iter().enumerate() {
+                let one = [tok];
+                let mut ctx_t =
+                    ExecutionContext::new(&one, 8, &mut logits_seq, &mut kv_seq).unwrap();
+                ctx_t.advance_position(idx).unwrap();
+                r.prefill_step(&mut ctx_t, &w).unwrap();
+            }
+            let mut ctx_d = ExecutionContext::new(&[], 8, &mut logits_seq, &mut kv_seq).unwrap();
+            ctx_d.advance_position(tokens.len()).unwrap();
+            ctx_d.prepare_decode(5).unwrap();
+            r.decode_step(&mut ctx_d, &w).unwrap();
+        } else {
+            let mut r = Qwen2Recipe::new();
+            r.num_layers = 1;
+            r.hidden_dim = 8;
+            r.ffn_dim = 16;
+            r.n_heads_q = 2;
+            r.n_heads_kv = 2;
+            r.head_dim = 4;
+            r.vocab_size = 16;
+
+            let mut ctx_b =
+                ExecutionContext::new(&tokens, 8, &mut logits_batched, &mut kv_batched).unwrap();
+            r.prefill_step(&mut ctx_b, &w)
+                .expect("qwen2 batched prefill");
+            ctx_b.prepare_decode(5).unwrap();
+            r.decode_step(&mut ctx_b, &w)
+                .expect("qwen2 post-batch decode");
+
+            for (idx, &tok) in tokens.iter().enumerate() {
+                let one = [tok];
+                let mut ctx_t =
+                    ExecutionContext::new(&one, 8, &mut logits_seq, &mut kv_seq).unwrap();
+                ctx_t.advance_position(idx).unwrap();
+                r.prefill_step(&mut ctx_t, &w).unwrap();
+            }
+            let mut ctx_d = ExecutionContext::new(&[], 8, &mut logits_seq, &mut kv_seq).unwrap();
+            ctx_d.advance_position(tokens.len()).unwrap();
+            ctx_d.prepare_decode(5).unwrap();
+            r.decode_step(&mut ctx_d, &w).unwrap();
+        }
+
+        for (idx, (&a, &b)) in logits_batched.iter().zip(logits_seq.iter()).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-4,
+                "is_qwen3={is_qwen3} batched vs sequential diverged at logit {idx}: {a} vs {b}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "with-kernels")]
+#[test]
+fn test_qwen2_q8_0_batched_prefill_and_prequant_decode_parity() {
+    let mut r = Qwen2Recipe::new();
+    r.num_layers = 1;
+    r.hidden_dim = 32;
+    r.ffn_dim = 32;
+    r.n_heads_q = 2;
+    r.n_heads_kv = 2;
+    r.head_dim = 16;
+    r.vocab_size = 16;
+
+    let mut w = build_qwen_dense_weights(32, 32, 16, false);
+    let mut q8_mat = Vec::with_capacity(32 * 34);
+    for row in 0..32_u8 {
+        q8_mat.extend_from_slice(&0x2C00_u16.to_le_bytes());
+        let val = i8::try_from((row % 7) + 1).unwrap().to_ne_bytes()[0];
+        q8_mat.resize(q8_mat.len() + 32, val);
+    }
+    for name in [
+        "blk.0.attn_q.weight",
+        "blk.0.attn_k.weight",
+        "blk.0.attn_v.weight",
+        "blk.0.attn_output.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_up.weight",
+        "blk.0.ffn_down.weight",
+    ] {
+        w.insert_raw(name, QuantType::Q8_0, &[32, 32], q8_mat.clone());
+    }
+
+    let tokens = [1_u32, 3, 6, 10];
+    let mut logits_batched = vec![0.0_f32; 16];
+    let mut kv_batched = vec![0.0_f32; 2 * 8 * 32];
+    let mut ctx_b =
+        ExecutionContext::new(&tokens, 8, &mut logits_batched, &mut kv_batched).unwrap();
+    r.prefill_step(&mut ctx_b, &w)
+        .expect("Q8_0 batched prefill succeeds");
+    ctx_b.prepare_decode(12).unwrap();
+    r.decode_step(&mut ctx_b, &w)
+        .expect("Q8_0 prequant decode succeeds");
+
+    let mut logits_seq = vec![0.0_f32; 16];
+    let mut kv_seq = vec![0.0_f32; 2 * 8 * 32];
+    for (idx, &tok) in tokens.iter().enumerate() {
+        let one = [tok];
+        let mut ctx_t = ExecutionContext::new(&one, 8, &mut logits_seq, &mut kv_seq).unwrap();
+        ctx_t.advance_position(idx).unwrap();
+        r.prefill_step(&mut ctx_t, &w).unwrap();
+    }
+    let mut ctx_d = ExecutionContext::new(&[], 8, &mut logits_seq, &mut kv_seq).unwrap();
+    ctx_d.advance_position(tokens.len()).unwrap();
+    ctx_d.prepare_decode(12).unwrap();
+    r.decode_step(&mut ctx_d, &w).unwrap();
+
+    for (idx, (&a, &b)) in logits_batched.iter().zip(logits_seq.iter()).enumerate() {
+        assert!(a.is_finite() && b.is_finite());
+        assert!(
+            (a - b).abs() < 1e-4,
+            "Q8_0 batched vs sequential diverged at logit {idx}: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn test_qwen_embedding_batched_last_token_eos_sensitivity() {
+    let mut emb = QwenEmbeddingRecipe::new();
+    emb.base.num_layers = 1;
+    emb.base.hidden_dim = 8;
+    emb.base.ffn_dim = 16;
+    emb.base.n_heads_q = 2;
+    emb.base.n_heads_kv = 2;
+    emb.base.head_dim = 4;
+    emb.base.vocab_size = 16;
+
+    let w = build_qwen_dense_weights(8, 16, 16, true);
+    let mut out_a = vec![0.0_f32; 8];
+    let mut out_b = vec![0.0_f32; 8];
+    let mut empty_logits: [f32; 0] = [];
+    let mut empty_kv: [f32; 0] = [];
+    {
+        let mut ctx_a = ExecutionContext::new(&[1, 3, 5, 14], 8, &mut empty_logits, &mut empty_kv)
+            .unwrap()
+            .with_embedding_output(&mut out_a, EmbeddingPooling::LastToken, None)
+            .unwrap();
+        emb.prefill_step(&mut ctx_a, &w).unwrap();
+    }
+    {
+        let mut ctx_b = ExecutionContext::new(&[1, 3, 5, 15], 8, &mut empty_logits, &mut empty_kv)
+            .unwrap()
+            .with_embedding_output(&mut out_b, EmbeddingPooling::LastToken, None)
+            .unwrap();
+        emb.prefill_step(&mut ctx_b, &w).unwrap();
+    }
+
+    let diff = out_a
+        .iter()
+        .zip(out_b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        diff > 1e-3,
+        "LastToken embedding pooling must reflect trailing EOS token"
+    );
+}
+
+#[test]
+fn test_qwen_model_cache_no_stale_hit_across_distinct_models() {
+    let mut r = Qwen3Recipe::new();
+    r.num_layers = 1;
+    r.hidden_dim = 8;
+    r.ffn_dim = 16;
+    r.n_heads_q = 2;
+    r.n_heads_kv = 2;
+    r.head_dim = 4;
+    r.vocab_size = 16;
+
+    let w_a = build_qwen_dense_weights(8, 16, 16, true);
+    let mut w_b = build_qwen_dense_weights(8, 16, 16, true);
+    w_b.insert_filled("output_norm.weight", &[8], 2.5);
+
+    let mut logits_a = vec![0.0_f32; 16];
+    let mut kv_a = vec![0.0_f32; 64];
+    let mut ctx_a = ExecutionContext::new(&[1, 2], 8, &mut logits_a, &mut kv_a).unwrap();
+    r.prefill_step(&mut ctx_a, &w_a).unwrap();
+
+    let mut logits_b = vec![0.0_f32; 16];
+    let mut kv_b = vec![0.0_f32; 64];
+    let mut ctx_b = ExecutionContext::new(&[1, 2], 8, &mut logits_b, &mut kv_b).unwrap();
+    r.prefill_step(&mut ctx_b, &w_b).unwrap();
+
+    let diff = logits_a
+        .iter()
+        .zip(logits_b.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        diff > 1e-3,
+        "distinct models must not reuse stale cached norm weights"
+    );
+}

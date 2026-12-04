@@ -9,12 +9,14 @@ use jero_core::{
     ArchRecipe, EmbeddingPooling, ExecutionContext, K3Error, ModelMetadata, ModelWeights, QuantType,
 };
 
+use crate::cache::{QwenCacheSpec, QwenModelCache, get_or_build_model_cache};
 use crate::common::{
-    bounds_err, collect_layer0_sequence_hidden, ensure_all_finite, even_head_dim,
-    is_supported_quant, read_required_1d_f32, rmsnorm_standard, run_dense_attention_sublayer,
-    run_dense_swiglu_ffn, validate_model_quant_and_adr023, validate_model_weights_adr023,
+    PrefillInput, QwenBatchScratch, bounds_err, embed_prefill_chunk, ensure_all_finite,
+    even_head_dim, is_supported_quant, run_batched_dense_attention_layer,
+    run_batched_dense_swiglu_layer, validate_model_quant_and_adr023, validate_model_weights_adr023,
+    validate_prefill_bounds,
 };
-use crate::kernels_compat::pool_and_l2_normalize;
+use crate::kernels_compat::{pool_and_l2_normalize, rmsnorm};
 use crate::qwen2::Qwen3Recipe;
 
 /// Configuration for `QwenEmbeddingRecipe` (`"qwen3-embedding"`).
@@ -142,20 +144,18 @@ impl QwenEmbeddingRecipe {
         Ok((mode_code, matryoshka_dim, effective_dim))
     }
 
-    fn run_embedding_layers(
+    fn run_embedding_layers_batched(
         &self,
         ctx: &mut ExecutionContext<'_>,
-        hiddens: &mut [Vec<f32>],
-        start_pos: usize,
-        seq_end: usize,
+        cache: &QwenModelCache,
+        bs: &mut QwenBatchScratch,
+        span: (usize, usize, usize),
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let hidden_dim = self.base.hidden_dim;
+        let (total_new, start_pos, seq_end) = span;
         let num_layers = self.base.num_layers;
-        let eps = self.base.rms_eps;
         let attn = self.base.attn_spec();
         let kv_dim = self.base.n_heads_kv * even_head_dim(self.base.head_dim);
-        let total_new = hiddens.len();
 
         let use_caller_kv = !ctx.kv_cache().is_empty();
         let caller_layer_stride = if use_caller_kv {
@@ -202,40 +202,20 @@ impl QwenEmbeddingRecipe {
                 transient_layer_kv.fill(0.0);
                 &mut transient_layer_kv[..]
             };
-
-            let ffn_norm_w = read_required_1d_f32(
-                weights,
-                &format!("blk.{layer}.ffn_norm.weight"),
-                &[&format!(
-                    "model.layers.{layer}.post_attention_layernorm.weight"
-                )],
-                hidden_dim,
+            let layer_cache = &cache.layers[layer];
+            run_batched_dense_attention_layer(
                 "qwen3-embedding",
+                attn,
+                layer,
+                total_new,
+                start_pos,
+                seq_end,
+                layer_cache,
+                bs,
+                layer_kv,
+                weights,
             )?;
-
-            for (step_idx, hidden) in hiddens.iter_mut().enumerate() {
-                run_dense_attention_sublayer(
-                    attn,
-                    layer,
-                    start_pos + step_idx,
-                    seq_end,
-                    hidden,
-                    layer_kv,
-                    weights,
-                )?;
-                let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-                rmsnorm_standard(&mut norm_ffn_in, hidden, &ffn_norm_w, eps)?;
-                let ffn_out = run_dense_swiglu_ffn(
-                    layer,
-                    hidden_dim,
-                    self.base.ffn_dim,
-                    &norm_ffn_in,
-                    weights,
-                )?;
-                for (h, &r) in hidden.iter_mut().zip(ffn_out.iter()) {
-                    *h += r;
-                }
-            }
+            run_batched_dense_swiglu_layer(attn, layer, total_new, layer_cache, bs, weights)?;
         }
         Ok(())
     }
@@ -277,25 +257,63 @@ impl ArchRecipe for QwenEmbeddingRecipe {
         let hidden_dim = self.base.hidden_dim;
         let eps = self.base.rms_eps;
         let (mode_code, matryoshka_dim, effective_dim) = self.resolve_pooling_and_dim(ctx)?;
-        let (mut hiddens, start_pos, seq_end) =
-            collect_layer0_sequence_hidden(ctx, "qwen3-embedding", hidden_dim, weights)?;
-        let total_new = hiddens.len();
+        let prompt = ctx
+            .jump_forward_tokens()
+            .unwrap_or_else(|| ctx.prompt_tokens())
+            .to_vec();
+        let bounds = validate_prefill_bounds(ctx, "qwen3-embedding", hidden_dim)?;
+        let (soft_owned, num_soft) = (bounds.soft_embeds.map(<[f32]>::to_vec), bounds.num_soft);
+        let start_pos = bounds.start_pos;
+        let seq_end = bounds.seq_end;
+        let total_new = num_soft + prompt.len();
 
-        self.run_embedding_layers(ctx, &mut hiddens, start_pos, seq_end, weights)?;
-
-        let out_norm_w = read_required_1d_f32(
+        let attn = self.base.attn_spec();
+        let cache = get_or_build_model_cache(
+            QwenCacheSpec {
+                arch: "qwen3-embedding",
+                num_layers: self.base.num_layers,
+                hidden_dim,
+                n_heads_q: attn.n_heads_q,
+                n_heads_kv: attn.n_heads_kv,
+                head_dim: attn.head_dim,
+                use_qkv_bias: attn.use_qkv_bias,
+                use_qk_norm: attn.use_qk_norm,
+                qwen35_full_interval: None,
+                num_experts: None,
+                mla: None,
+            },
             weights,
-            "output_norm.weight",
-            &["model.norm.weight"],
-            hidden_dim,
-            "qwen3-embedding",
         )?;
-        let mut hidden_seq = vec![0.0_f32; total_new * hidden_dim];
-        for (step_idx, hidden) in hiddens.iter().enumerate() {
-            let dst = &mut hidden_seq[step_idx * hidden_dim..(step_idx + 1) * hidden_dim];
-            rmsnorm_standard(dst, hidden, &out_norm_w, eps)?;
+
+        let mut bs = QwenBatchScratch::new(attn, total_new);
+        embed_prefill_chunk(
+            &mut bs.hidden[..total_new * hidden_dim],
+            PrefillInput {
+                soft_embeds: soft_owned.as_deref(),
+                num_soft,
+                prompt: &prompt,
+            },
+            0,
+            total_new,
+            hidden_dim,
+            weights,
+        )?;
+
+        self.run_embedding_layers_batched(
+            ctx,
+            &cache,
+            &mut bs,
+            (total_new, start_pos, seq_end),
+            weights,
+        )?;
+
+        for step_idx in 0..total_new {
+            let src = &bs.hidden[step_idx * hidden_dim..(step_idx + 1) * hidden_dim];
+            let dst = &mut bs.norm[step_idx * hidden_dim..(step_idx + 1) * hidden_dim];
+            rmsnorm(dst, src, &cache.output_norm, eps)?;
         }
-        ensure_all_finite("qwen3_embedding_hidden_seq", &hidden_seq)?;
+        let hidden_seq = &bs.norm[..total_new * hidden_dim];
+        ensure_all_finite("qwen3_embedding_hidden_seq", hidden_seq)?;
 
         let emb_out = ctx.embedding_output_mut().ok_or_else(|| {
             bounds_err(
@@ -311,7 +329,7 @@ impl ArchRecipe for QwenEmbeddingRecipe {
         }
         pool_and_l2_normalize(
             &mut emb_out[..effective_dim],
-            &hidden_seq,
+            hidden_seq,
             total_new,
             hidden_dim,
             mode_code,
