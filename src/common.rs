@@ -5,9 +5,12 @@ use jero_core::{ExecutionContext, K3Error, ModelMetadata, ModelWeights, QuantTyp
 #[cfg(not(miri))]
 use rayon::prelude::*;
 
+use crate::cache::{QwenCacheSpec, QwenLayerCache, QwenModelCache, get_or_build_model_cache};
 use crate::kernels_compat::{
-    apply_rope, dequantize_row, dispatch_non_f32_matvec, dot_product_f32, gqa_causal_attention,
-    is_supported_quant as compat_is_supported_quant, rmsnorm, swiglu,
+    PreQuantBuffers, apply_rope, dequantize_row, dispatch_non_f32_matvec, dot_product_f32,
+    gqa_causal_attention, gqa_causal_attention_prefill,
+    is_supported_quant as compat_is_supported_quant, prepare_prequant_for_views, rmsnorm, swiglu,
+    try_matmul_quant_parallel, try_matvec_prequant,
 };
 
 /// Returns `true` if `quant` is supported by the Qwen / `DeepSeek2` execution backend.
@@ -463,6 +466,61 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     matvec_any_slice(out, weights, input)
 }
 
+pub(crate) fn matvec_prequant_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+    prequant: &PreQuantBuffers,
+    has_q8k: bool,
+    has_q8_0: bool,
+) -> Result<(), K3Error> {
+    if has_q8k || has_q8_0 {
+        validate_matvec_dimensions(weights, out.len(), input.len())?;
+        if let Some(res) = try_matvec_prequant(out, weights, prequant, has_q8k, has_q8_0) {
+            return res;
+        }
+    }
+    matvec_any(out, weights, input)
+}
+
+pub(crate) fn matmul_any(
+    out: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    m: usize,
+) -> Result<(), K3Error> {
+    if m == 0 || out.is_empty() || inputs.is_empty() || out.len() % m != 0 || inputs.len() % m != 0
+    {
+        return Err(bounds_err(
+            weights.name(),
+            weights.offset(),
+            size_of_val(out),
+            size_of_val(inputs),
+            format!(
+                "invalid matmul dimensions: m={m}, out_len={}, in_len={}",
+                out.len(),
+                inputs.len()
+            ),
+        ));
+    }
+    let out_dim = out.len() / m;
+    let in_dim = inputs.len() / m;
+    validate_matvec_dimensions(weights, out_dim, in_dim)?;
+    if m == 1 {
+        return matvec_any(out, weights, inputs);
+    }
+    if try_matmul_quant_parallel(out, weights, inputs, m)? {
+        return Ok(());
+    }
+    for (out_row, in_row) in out
+        .chunks_exact_mut(out_dim)
+        .zip(inputs.chunks_exact(in_dim))
+    {
+        matvec_any(out_row, weights, in_row)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn project_required(
     weights: &dyn ModelWeights,
     primary: &str,
@@ -669,107 +727,6 @@ pub(crate) fn validate_model_quant_and_adr023(
     validate_model_weights_adr023(architecture_id, weights)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared autoregressive transformer layer loop parameterized by FFN block"
-)]
-pub(crate) fn execute_standard_token_with_ffn<F>(
-    arch: &str,
-    num_layers: usize,
-    attn: DenseAttnLayerSpec,
-    mut hidden: Vec<f32>,
-    pos: usize,
-    seq_len: usize,
-    kv_cache: &mut [f32],
-    logits: &mut [f32],
-    weights: &dyn ModelWeights,
-    mut ffn_fn: F,
-) -> Result<(), K3Error>
-where
-    F: FnMut(usize, &[f32]) -> Result<Vec<f32>, K3Error>,
-{
-    validate_model_weights_adr023(arch, weights)?;
-    if num_layers == 0 || attn.hidden_dim == 0 || attn.n_heads_q == 0 || attn.n_heads_kv == 0 {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: arch.to_owned(),
-            reason: format!(
-                "invalid model dimensions: num_layers={num_layers}, hidden_dim={}, n_heads_q={}, n_heads_kv={}",
-                attn.hidden_dim, attn.n_heads_q, attn.n_heads_kv
-            ),
-        });
-    }
-    if !attn.rms_eps.is_finite() || attn.rms_eps <= 0.0 {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: arch.to_owned(),
-            reason: format!("rms_eps must be finite and positive, got {}", attn.rms_eps),
-        });
-    }
-    if hidden.len() != attn.hidden_dim {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: arch.to_owned(),
-            reason: format!(
-                "layer-0 hidden length {} does not match hidden_dim {}",
-                hidden.len(),
-                attn.hidden_dim
-            ),
-        });
-    }
-
-    let hidden_dim = attn.hidden_dim;
-    let eps = attn.rms_eps;
-    let layer_stride = kv_cache.len() / num_layers;
-
-    for layer in 0..num_layers {
-        let layer_kv = if layer_stride > 0 {
-            &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride]
-        } else {
-            &mut []
-        };
-        run_dense_attention_sublayer(attn, layer, pos, seq_len, &mut hidden, layer_kv, weights)?;
-
-        let ffn_norm_w = read_required_1d_f32(
-            weights,
-            &format!("blk.{layer}.ffn_norm.weight"),
-            &[&format!(
-                "model.layers.{layer}.post_attention_layernorm.weight"
-            )],
-            hidden_dim,
-            arch,
-        )?;
-        let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-        rmsnorm_standard(&mut norm_ffn_in, &hidden, &ffn_norm_w, eps)?;
-
-        let ffn_out = ffn_fn(layer, &norm_ffn_in)?;
-        if ffn_out.len() != hidden_dim {
-            return Err(bounds_err(
-                "ffn_out",
-                0,
-                size_of_val(ffn_out.as_slice()),
-                hidden_dim.saturating_mul(size_of::<f32>()),
-                format!(
-                    "FFN output length {} != hidden_dim {hidden_dim}",
-                    ffn_out.len()
-                ),
-            ));
-        }
-        for (h, &r) in hidden.iter_mut().zip(ffn_out.iter()) {
-            *h += r;
-        }
-    }
-
-    let out_norm_w = read_required_1d_f32(
-        weights,
-        "output_norm.weight",
-        &["model.norm.weight"],
-        hidden_dim,
-        arch,
-    )?;
-    let mut normed_final = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut normed_final, &hidden, &out_norm_w, eps)?;
-    project_lm_head(weights, &normed_final, logits)?;
-    Ok(())
-}
-
 /// Applies standard `RMSNorm` (`output = input / sqrt(mean(input^2) + eps) * weight`).
 ///
 /// # Errors
@@ -785,13 +742,18 @@ pub fn rmsnorm_standard(
     rmsnorm(output, input, weight, eps)
 }
 
-fn apply_per_head_standard_rmsnorm(
+fn apply_per_head_rmsnorm_into(
     heads: &mut [f32],
     head_dim: usize,
     weight: &[f32],
     eps: f32,
+    tmp: &mut [f32],
 ) -> Result<(), K3Error> {
-    if head_dim == 0 || weight.len() != head_dim || heads.len() % head_dim != 0 {
+    if head_dim == 0
+        || weight.len() != head_dim
+        || heads.len() % head_dim != 0
+        || tmp.len() != head_dim
+    {
         return Err(bounds_err(
             "qk_norm",
             0,
@@ -804,29 +766,29 @@ fn apply_per_head_standard_rmsnorm(
             ),
         ));
     }
-    let mut tmp = vec![0.0_f32; head_dim];
     for head in heads.chunks_exact_mut(head_dim) {
-        rmsnorm(&mut tmp, head, weight, eps)?;
-        head.copy_from_slice(&tmp);
+        rmsnorm(tmp, head, weight, eps)?;
+        head.copy_from_slice(tmp);
     }
     Ok(())
 }
 
-/// Looks up and dequantizes a single token row from `token_embd.weight` (or `model.embed_tokens.weight`).
-///
-/// Fails closed per ADR-045 if the embedding table is missing, uses an unsupported quantization
-/// format, does not match `hidden_dim`, `token_id` is out of bounds, or decoded elements are
-/// non-finite.
-///
-/// # Errors
-///
-/// Returns [`K3Error::TensorBoundsError`] or [`K3Error::CapabilityMismatch`] on missing,
-/// out-of-bounds, non-finite, or unsupported embedding tensors.
-pub fn embed_token(
+fn apply_per_head_standard_rmsnorm(
+    heads: &mut [f32],
+    head_dim: usize,
+    weight: &[f32],
+    eps: f32,
+) -> Result<(), K3Error> {
+    let mut tmp = vec![0.0_f32; head_dim];
+    apply_per_head_rmsnorm_into(heads, head_dim, weight, eps, &mut tmp)
+}
+
+pub(crate) fn embed_token_into(
     token_id: u32,
-    hidden_dim: usize,
+    hidden: &mut [f32],
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+) -> Result<(), K3Error> {
+    let hidden_dim = hidden.len();
     if hidden_dim == 0 {
         return Err(bounds_err(
             "token_embd.weight",
@@ -871,9 +833,27 @@ pub fn embed_token(
         ));
     }
 
+    dequantize_row(&embd, token_idx, hidden)?;
+    ensure_all_finite(embd.name(), hidden)
+}
+
+/// Looks up and dequantizes a single token row from `token_embd.weight` (or `model.embed_tokens.weight`).
+///
+/// Fails closed per ADR-045 if the embedding table is missing, uses an unsupported quantization
+/// format, does not match `hidden_dim`, `token_id` is out of bounds, or decoded elements are
+/// non-finite.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] or [`K3Error::CapabilityMismatch`] on missing,
+/// out-of-bounds, non-finite, or unsupported embedding tensors.
+pub fn embed_token(
+    token_id: u32,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<Vec<f32>, K3Error> {
     let mut hidden = vec![0.0_f32; hidden_dim];
-    dequantize_row(&embd, token_idx, &mut hidden)?;
-    ensure_all_finite(embd.name(), &hidden)?;
+    embed_token_into(token_id, &mut hidden, weights)?;
     Ok(hidden)
 }
 
@@ -1145,23 +1125,1070 @@ pub fn run_dense_swiglu_ffn(
     )
 }
 
-/// Runs a dense causal `GQA` attention sublayer with unit attention and residual scaling.
-///
-/// # Errors
-///
-/// Returns [`K3Error`] if any required norm, projection, bias, or KV cache invariant fails.
-pub(crate) fn run_dense_attention_sublayer(
+pub(crate) const PREFILL_CHUNK_TOKENS: usize = 64;
+
+pub(crate) struct QwenDecodeScratch {
+    pub(crate) hidden: Vec<f32>,
+    pub(crate) norm_hidden: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) proj_attn: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) act: Vec<f32>,
+    pub(crate) ffn_out: Vec<f32>,
+    pub(crate) head_tmp: Vec<f32>,
+    pub(crate) prequant: PreQuantBuffers,
+    pub(crate) scores_scratch: Vec<f32>,
+}
+
+impl QwenDecodeScratch {
+    pub(crate) fn new(spec: DenseAttnLayerSpec) -> Self {
+        let hd_even = even_head_dim(spec.head_dim);
+        let q_dim = spec.n_heads_q * hd_even;
+        let kv_dim = spec.n_heads_kv * hd_even;
+        let max_cols = spec.hidden_dim.max(spec.ffn_dim).max(q_dim);
+        Self {
+            hidden: vec![0.0_f32; spec.hidden_dim],
+            norm_hidden: vec![0.0_f32; spec.hidden_dim],
+            q: vec![0.0_f32; q_dim],
+            k: vec![0.0_f32; kv_dim],
+            v: vec![0.0_f32; kv_dim],
+            attn_out: vec![0.0_f32; q_dim],
+            proj_attn: vec![0.0_f32; spec.hidden_dim],
+            gate: vec![0.0_f32; spec.ffn_dim],
+            up: vec![0.0_f32; spec.ffn_dim],
+            act: vec![0.0_f32; spec.ffn_dim],
+            ffn_out: vec![0.0_f32; spec.hidden_dim],
+            head_tmp: vec![0.0_f32; hd_even],
+            prequant: PreQuantBuffers::with_capacity(max_cols),
+            scores_scratch: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct QwenBatchScratch {
+    pub(crate) hidden: Vec<f32>,
+    pub(crate) norm: Vec<f32>,
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<f32>,
+    pub(crate) v: Vec<f32>,
+    pub(crate) attn_out: Vec<f32>,
+    pub(crate) proj: Vec<f32>,
+    pub(crate) gate: Vec<f32>,
+    pub(crate) up: Vec<f32>,
+    pub(crate) act: Vec<f32>,
+    pub(crate) head_tmp: Vec<f32>,
+    pub(crate) scores_scratch: Vec<f32>,
+}
+
+impl QwenBatchScratch {
+    pub(crate) fn new(spec: DenseAttnLayerSpec, max_m: usize) -> Self {
+        let hd_even = even_head_dim(spec.head_dim);
+        let q_dim = spec.n_heads_q * hd_even;
+        let kv_dim = spec.n_heads_kv * hd_even;
+        Self {
+            hidden: vec![0.0_f32; max_m * spec.hidden_dim],
+            norm: vec![0.0_f32; max_m * spec.hidden_dim],
+            q: vec![0.0_f32; max_m * q_dim],
+            k: vec![0.0_f32; max_m * kv_dim],
+            v: vec![0.0_f32; max_m * kv_dim],
+            attn_out: vec![0.0_f32; max_m * q_dim],
+            proj: vec![0.0_f32; max_m * spec.hidden_dim],
+            gate: vec![0.0_f32; max_m * spec.ffn_dim],
+            up: vec![0.0_f32; max_m * spec.ffn_dim],
+            act: vec![0.0_f32; max_m * spec.ffn_dim],
+            head_tmp: vec![0.0_f32; hd_even],
+            scores_scratch: Vec::new(),
+        }
+    }
+}
+
+fn add_cached_bias(buf: &mut [f32], bias: Option<&[f32]>, width: usize) {
+    if let Some(b) = bias {
+        for row in buf.chunks_exact_mut(width) {
+            for (dst, &val) in row.iter_mut().zip(b.iter()) {
+                *dst += val;
+            }
+        }
+    }
+}
+
+fn apply_rope_batch(
+    buf: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    start_pos: usize,
+    seq_len: usize,
+    theta: f32,
+) -> Result<(), K3Error> {
+    let stride = n_heads * head_dim;
+    for (offset, tok) in buf.chunks_exact_mut(stride).enumerate() {
+        apply_rope(tok, head_dim, start_pos + offset, seq_len, theta)?;
+    }
+    Ok(())
+}
+
+fn norm_rows(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    width: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    for (dst, src) in out.chunks_exact_mut(width).zip(input.chunks_exact(width)) {
+        rmsnorm(dst, src, weight, eps)?;
+    }
+    Ok(())
+}
+
+fn resolve_checked_2d<'w>(
+    weights: &'w dyn ModelWeights,
+    primary: &str,
+    aliases: &[&str],
+    in_dim: usize,
+    out_dim: usize,
+    arch: &str,
+) -> Result<TensorView<'w>, K3Error> {
+    let view = resolve_tensor(weights, primary, aliases)?;
+    ensure_quant_supported(arch, &view)?;
+    validate_matvec_dimensions(&view, out_dim, in_dim)?;
+    Ok(view)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched GQA KV attention handles both contiguous prefill and ring wraparound"
+)]
+pub(crate) fn run_gqa_causal_batched(
+    spec: DenseAttnLayerSpec,
+    start_pos: usize,
+    m: usize,
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    attn_out: &mut [f32],
+    layer_kv: &mut [f32],
+    attn_scale_override: Option<f32>,
+    scores_scratch: &mut Vec<f32>,
+) -> Result<(), K3Error> {
+    let head_d_even = even_head_dim(spec.head_dim);
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
+    if kv_dim == 0 || spec.n_heads_q == 0 || spec.n_heads_kv == 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "qwen".to_owned(),
+            reason: "GQA attention requires non-zero head geometry and kv_dim".to_owned(),
+        });
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "head_dim fits comfortably in f32"
+    )]
+    let scale = attn_scale_override.unwrap_or_else(|| 1.0_f32 / (head_d_even as f32).sqrt());
+    let slot_stride = 2 * kv_dim;
+    let capacity_slots = layer_kv.len() / slot_stride;
+    if capacity_slots == 0 {
+        return Err(bounds_err(
+            "kv_cache",
+            0,
+            slot_stride.saturating_mul(size_of::<f32>()),
+            size_of_val(layer_kv),
+            format!(
+                "layer KV cache length {} floats is smaller than 1 token slot ({slot_stride} floats)",
+                layer_kv.len()
+            ),
+        ));
+    }
+
+    let end_pos = start_pos + m;
+    let ring_elems = capacity_slots * kv_dim;
+    let (k_ring, v_ring) = layer_kv[..2 * ring_elems].split_at_mut(ring_elems);
+    if end_pos <= capacity_slots {
+        k_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(k);
+        v_ring[start_pos * kv_dim..end_pos * kv_dim].copy_from_slice(v);
+        gqa_causal_attention_prefill(
+            attn_out,
+            q,
+            &k_ring[..end_pos * kv_dim],
+            &v_ring[..end_pos * kv_dim],
+            m,
+            spec.n_heads_q,
+            spec.n_heads_kv,
+            head_d_even,
+            start_pos,
+            end_pos,
+            scale,
+            scores_scratch,
+        )
+    } else {
+        for t in 0..m {
+            let pos = start_pos + t;
+            let slot = pos % capacity_slots;
+            let active_len = (pos + 1).min(capacity_slots);
+            k_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&k[t * kv_dim..(t + 1) * kv_dim]);
+            v_ring[slot * kv_dim..(slot + 1) * kv_dim]
+                .copy_from_slice(&v[t * kv_dim..(t + 1) * kv_dim]);
+            gqa_causal_attention_prefill(
+                &mut attn_out[t * q_dim..(t + 1) * q_dim],
+                &q[t * q_dim..(t + 1) * q_dim],
+                &k_ring[..active_len * kv_dim],
+                &v_ring[..active_len * kv_dim],
+                1,
+                spec.n_heads_q,
+                spec.n_heads_kv,
+                head_d_even,
+                active_len - 1,
+                active_len,
+                scale,
+                scores_scratch,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn project_cached_qkv(
+    arch: &str,
+    spec: DenseAttnLayerSpec,
+    layer: usize,
+    scratch: &mut QwenDecodeScratch,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let hidden_dim = spec.hidden_dim;
+    let head_d_even = even_head_dim(spec.head_dim);
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
+
+    let q_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_q.weight"),
+        &[&format!("model.layers.{layer}.self_attn.q_proj.weight")],
+        hidden_dim,
+        q_dim,
+        arch,
+    )?;
+    let k_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_k.weight"),
+        &[&format!("model.layers.{layer}.self_attn.k_proj.weight")],
+        hidden_dim,
+        kv_dim,
+        arch,
+    )?;
+    let v_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_v.weight"),
+        &[&format!("model.layers.{layer}.self_attn.v_proj.weight")],
+        hidden_dim,
+        kv_dim,
+        arch,
+    )?;
+    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
+        &scratch.norm_hidden,
+        &[&q_view, &k_view, &v_view],
+        &mut scratch.prequant,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.q,
+        &q_view,
+        &scratch.norm_hidden,
+        &scratch.prequant,
+        has_q8k,
+        has_q8_0,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.k,
+        &k_view,
+        &scratch.norm_hidden,
+        &scratch.prequant,
+        has_q8k,
+        has_q8_0,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.v,
+        &v_view,
+        &scratch.norm_hidden,
+        &scratch.prequant,
+        has_q8k,
+        has_q8_0,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cached single-token GQA attention shares PreQuantBuffers across QKV and scratch"
+)]
+pub(crate) fn run_dense_attention_sublayer_cached(
+    arch: &str,
     spec: DenseAttnLayerSpec,
     layer: usize,
     pos: usize,
     seq_len: usize,
-    hidden: &mut [f32],
+    layer_cache: &QwenLayerCache,
+    scratch: &mut QwenDecodeScratch,
+    layer_kv: &mut [f32],
+    weights: &dyn ModelWeights,
+    attn_scale_override: Option<f32>,
+    residual_scale: f32,
+) -> Result<(), K3Error> {
+    let hidden_dim = spec.hidden_dim;
+    let head_d_even = even_head_dim(spec.head_dim);
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
+
+    rmsnorm(
+        &mut scratch.norm_hidden,
+        &scratch.hidden,
+        &layer_cache.attn_norm,
+        spec.rms_eps,
+    )?;
+    project_cached_qkv(arch, spec, layer, scratch, weights)?;
+
+    if spec.use_qkv_bias {
+        add_cached_bias(&mut scratch.q, layer_cache.q_bias.as_deref(), q_dim);
+        add_cached_bias(&mut scratch.k, layer_cache.k_bias.as_deref(), kv_dim);
+        add_cached_bias(&mut scratch.v, layer_cache.v_bias.as_deref(), kv_dim);
+    }
+    if let (Some(qn), Some(kn)) = (&layer_cache.q_norm, &layer_cache.k_norm) {
+        apply_per_head_rmsnorm_into(
+            &mut scratch.q,
+            head_d_even,
+            qn,
+            spec.rms_eps,
+            &mut scratch.head_tmp,
+        )?;
+        apply_per_head_rmsnorm_into(
+            &mut scratch.k,
+            head_d_even,
+            kn,
+            spec.rms_eps,
+            &mut scratch.head_tmp,
+        )?;
+    }
+
+    let rope_seq = seq_len.max(pos + 1);
+    apply_rope(&mut scratch.q, head_d_even, pos, rope_seq, spec.rope_theta)?;
+    apply_rope(&mut scratch.k, head_d_even, pos, rope_seq, spec.rope_theta)?;
+
+    run_gqa_causal_batched(
+        spec,
+        pos,
+        1,
+        &scratch.q,
+        &scratch.k,
+        &scratch.v,
+        &mut scratch.attn_out,
+        layer_kv,
+        attn_scale_override,
+        &mut scratch.scores_scratch,
+    )?;
+
+    let o_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_output.weight"),
+        &[&format!("model.layers.{layer}.self_attn.o_proj.weight")],
+        q_dim,
+        hidden_dim,
+        arch,
+    )?;
+    matvec_any(&mut scratch.proj_attn, &o_view, &scratch.attn_out)?;
+    for (h, &r) in scratch.hidden.iter_mut().zip(scratch.proj_attn.iter()) {
+        *h += r * residual_scale;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_dense_swiglu_ffn_cached(
+    layer: usize,
+    hidden_dim: usize,
+    ffn_dim: usize,
+    scratch: &mut QwenDecodeScratch,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let gate_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_gate.weight"),
+        &[&format!("model.layers.{layer}.mlp.gate_proj.weight")],
+        hidden_dim,
+        ffn_dim,
+        "qwen",
+    )?;
+    let up_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_up.weight"),
+        &[&format!("model.layers.{layer}.mlp.up_proj.weight")],
+        hidden_dim,
+        ffn_dim,
+        "qwen",
+    )?;
+    let down_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_down.weight"),
+        &[&format!("model.layers.{layer}.mlp.down_proj.weight")],
+        ffn_dim,
+        hidden_dim,
+        "qwen",
+    )?;
+    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
+        &scratch.norm_hidden,
+        &[&gate_view, &up_view],
+        &mut scratch.prequant,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.gate,
+        &gate_view,
+        &scratch.norm_hidden,
+        &scratch.prequant,
+        has_q8k,
+        has_q8_0,
+    )?;
+    matvec_prequant_any(
+        &mut scratch.up,
+        &up_view,
+        &scratch.norm_hidden,
+        &scratch.prequant,
+        has_q8k,
+        has_q8_0,
+    )?;
+    swiglu(&mut scratch.act, &scratch.gate, &scratch.up)?;
+    matvec_any(&mut scratch.ffn_out, &down_view, &scratch.act)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched GQA attention sublayer takes layer geometry, chunk range, cache, scratch, and KV"
+)]
+pub(crate) fn run_batched_dense_attention_layer(
+    arch: &str,
+    spec: DenseAttnLayerSpec,
+    layer: usize,
+    m: usize,
+    chunk_start_pos: usize,
+    total_seq_len: usize,
+    layer_cache: &QwenLayerCache,
+    bs: &mut QwenBatchScratch,
     layer_kv: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    run_dense_attention_sublayer_scaled(
-        spec, layer, pos, seq_len, hidden, layer_kv, weights, None, 1.0,
-    )
+    let hidden_dim = spec.hidden_dim;
+    let head_d_even = even_head_dim(spec.head_dim);
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
+
+    let hidden = &mut bs.hidden[..m * hidden_dim];
+    let norm = &mut bs.norm[..m * hidden_dim];
+    let q = &mut bs.q[..m * q_dim];
+    let k = &mut bs.k[..m * kv_dim];
+    let v = &mut bs.v[..m * kv_dim];
+    let attn_out = &mut bs.attn_out[..m * q_dim];
+    let proj = &mut bs.proj[..m * hidden_dim];
+
+    norm_rows(
+        norm,
+        hidden,
+        &layer_cache.attn_norm,
+        hidden_dim,
+        spec.rms_eps,
+    )?;
+
+    let q_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_q.weight"),
+        &[&format!("model.layers.{layer}.self_attn.q_proj.weight")],
+        hidden_dim,
+        q_dim,
+        arch,
+    )?;
+    let k_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_k.weight"),
+        &[&format!("model.layers.{layer}.self_attn.k_proj.weight")],
+        hidden_dim,
+        kv_dim,
+        arch,
+    )?;
+    let v_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_v.weight"),
+        &[&format!("model.layers.{layer}.self_attn.v_proj.weight")],
+        hidden_dim,
+        kv_dim,
+        arch,
+    )?;
+    matmul_any(q, &q_view, norm, m)?;
+    matmul_any(k, &k_view, norm, m)?;
+    matmul_any(v, &v_view, norm, m)?;
+
+    if spec.use_qkv_bias {
+        add_cached_bias(q, layer_cache.q_bias.as_deref(), q_dim);
+        add_cached_bias(k, layer_cache.k_bias.as_deref(), kv_dim);
+        add_cached_bias(v, layer_cache.v_bias.as_deref(), kv_dim);
+    }
+    if let (Some(qn), Some(kn)) = (&layer_cache.q_norm, &layer_cache.k_norm) {
+        apply_per_head_rmsnorm_into(q, head_d_even, qn, spec.rms_eps, &mut bs.head_tmp)?;
+        apply_per_head_rmsnorm_into(k, head_d_even, kn, spec.rms_eps, &mut bs.head_tmp)?;
+    }
+
+    let rope_seq = total_seq_len.max(chunk_start_pos + m);
+    apply_rope_batch(
+        q,
+        spec.n_heads_q,
+        head_d_even,
+        chunk_start_pos,
+        rope_seq,
+        spec.rope_theta,
+    )?;
+    apply_rope_batch(
+        k,
+        spec.n_heads_kv,
+        head_d_even,
+        chunk_start_pos,
+        rope_seq,
+        spec.rope_theta,
+    )?;
+
+    run_gqa_causal_batched(
+        spec,
+        chunk_start_pos,
+        m,
+        q,
+        k,
+        v,
+        attn_out,
+        layer_kv,
+        None,
+        &mut bs.scores_scratch,
+    )?;
+
+    let o_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.attn_output.weight"),
+        &[&format!("model.layers.{layer}.self_attn.o_proj.weight")],
+        q_dim,
+        hidden_dim,
+        arch,
+    )?;
+    matmul_any(proj, &o_view, attn_out, m)?;
+    for (h, &r) in hidden.iter_mut().zip(proj.iter()) {
+        *h += r;
+    }
+    Ok(())
+}
+
+pub(crate) fn run_batched_dense_swiglu_layer(
+    spec: DenseAttnLayerSpec,
+    layer: usize,
+    m: usize,
+    layer_cache: &QwenLayerCache,
+    bs: &mut QwenBatchScratch,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let hidden_dim = spec.hidden_dim;
+    let ffn_dim = spec.ffn_dim;
+    let hidden = &mut bs.hidden[..m * hidden_dim];
+    let norm = &mut bs.norm[..m * hidden_dim];
+    let gate = &mut bs.gate[..m * ffn_dim];
+    let up = &mut bs.up[..m * ffn_dim];
+    let act = &mut bs.act[..m * ffn_dim];
+    let proj = &mut bs.proj[..m * hidden_dim];
+
+    norm_rows(
+        norm,
+        hidden,
+        &layer_cache.ffn_norm,
+        hidden_dim,
+        spec.rms_eps,
+    )?;
+
+    let gate_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_gate.weight"),
+        &[&format!("model.layers.{layer}.mlp.gate_proj.weight")],
+        hidden_dim,
+        ffn_dim,
+        "qwen",
+    )?;
+    let up_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_up.weight"),
+        &[&format!("model.layers.{layer}.mlp.up_proj.weight")],
+        hidden_dim,
+        ffn_dim,
+        "qwen",
+    )?;
+    let down_view = resolve_checked_2d(
+        weights,
+        &format!("blk.{layer}.ffn_down.weight"),
+        &[&format!("model.layers.{layer}.mlp.down_proj.weight")],
+        ffn_dim,
+        hidden_dim,
+        "qwen",
+    )?;
+    matmul_any(gate, &gate_view, norm, m)?;
+    matmul_any(up, &up_view, norm, m)?;
+    swiglu(act, gate, up)?;
+    matmul_any(proj, &down_view, act, m)?;
+    for (h, &r) in hidden.iter_mut().zip(proj.iter()) {
+        *h += r;
+    }
+    Ok(())
+}
+
+fn validate_dense_spec(
+    arch: &str,
+    num_layers: usize,
+    spec: DenseAttnLayerSpec,
+) -> Result<(), K3Error> {
+    if num_layers == 0
+        || spec.hidden_dim == 0
+        || spec.n_heads_q == 0
+        || spec.n_heads_kv == 0
+        || spec.head_dim < 2
+    {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!(
+                "invalid model dimensions: num_layers={num_layers}, hidden_dim={}, n_heads_q={}, n_heads_kv={}, head_dim={}",
+                spec.hidden_dim, spec.n_heads_q, spec.n_heads_kv, spec.head_dim
+            ),
+        });
+    }
+    if !spec.rms_eps.is_finite() || spec.rms_eps <= 0.0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!("rms_eps must be finite and positive, got {}", spec.rms_eps),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) struct PrefillBounds<'a> {
+    pub(crate) soft_embeds: Option<&'a [f32]>,
+    pub(crate) num_soft: usize,
+    pub(crate) start_pos: usize,
+    pub(crate) seq_end: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PrefillInput<'a> {
+    pub(crate) soft_embeds: Option<&'a [f32]>,
+    pub(crate) num_soft: usize,
+    pub(crate) prompt: &'a [u32],
+}
+
+pub(crate) fn validate_prefill_bounds<'a>(
+    ctx: &'a ExecutionContext<'a>,
+    arch: &str,
+    hidden_dim: usize,
+) -> Result<PrefillBounds<'a>, K3Error> {
+    let prompt = ctx
+        .jump_forward_tokens()
+        .unwrap_or_else(|| ctx.prompt_tokens());
+    let start_pos = ctx.position();
+
+    let (soft_embeds, num_soft) = if let Some(embeds) = ctx.soft_prompt_embeds() {
+        let (n_soft, sp_dim) =
+            ctx.soft_prompt_dims()
+                .ok_or_else(|| K3Error::CapabilityMismatch {
+                    architecture: arch.to_owned(),
+                    reason: "soft_prompt_embeds set without soft_prompt_dims".to_owned(),
+                })?;
+        if sp_dim != hidden_dim {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!(
+                    "soft prompt embed_dim {sp_dim} does not match model hidden_dim {hidden_dim}"
+                ),
+            });
+        }
+        let expected_soft_len = n_soft.checked_mul(hidden_dim).ok_or_else(|| {
+            bounds_err(
+                "soft_prompt_embeds",
+                0,
+                usize::MAX,
+                size_of_val(embeds),
+                "soft prompt length overflow",
+            )
+        })?;
+        if embeds.len() != expected_soft_len {
+            return Err(bounds_err(
+                "soft_prompt_embeds",
+                0,
+                expected_soft_len.saturating_mul(size_of::<f32>()),
+                size_of_val(embeds),
+                format!(
+                    "soft_prompt_embeds length {} != {n_soft} * {hidden_dim}",
+                    embeds.len()
+                ),
+            ));
+        }
+        ensure_all_finite("soft_prompt_embeds", embeds)?;
+        (Some(embeds), n_soft)
+    } else {
+        (None, 0)
+    };
+
+    let total_new = num_soft
+        .checked_add(prompt.len())
+        .ok_or(K3Error::ContextLengthExceeded {
+            requested_tokens: usize::MAX,
+            max_context_tokens: ctx.n_ctx(),
+        })?;
+    if total_new == 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: "prefill prompt_tokens cannot be empty".to_owned(),
+        });
+    }
+    let context_limit = ctx
+        .kv_geometry()
+        .map_or(ctx.n_ctx(), |g| g.seq_capacity.min(ctx.n_ctx()));
+    let seq_end = start_pos
+        .checked_add(total_new)
+        .ok_or(K3Error::ContextLengthExceeded {
+            requested_tokens: usize::MAX,
+            max_context_tokens: context_limit,
+        })?;
+    if seq_end > context_limit {
+        return Err(K3Error::ContextLengthExceeded {
+            requested_tokens: seq_end,
+            max_context_tokens: context_limit,
+        });
+    }
+    Ok(PrefillBounds {
+        soft_embeds,
+        num_soft,
+        start_pos,
+        seq_end,
+    })
+}
+
+pub(crate) fn embed_prefill_chunk(
+    dst_hidden: &mut [f32],
+    input: PrefillInput<'_>,
+    chunk_offset: usize,
+    chunk_len: usize,
+    hidden_dim: usize,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    for t in 0..chunk_len {
+        let idx = chunk_offset + t;
+        let dst = &mut dst_hidden[t * hidden_dim..(t + 1) * hidden_dim];
+        if let Some(embeds) = input.soft_embeds
+            && idx < input.num_soft
+        {
+            dst.copy_from_slice(&embeds[idx * hidden_dim..(idx + 1) * hidden_dim]);
+        } else {
+            embed_token_into(input.prompt[idx - input.num_soft], dst, weights)?;
+        }
+    }
+    Ok(())
+}
+
+struct DenseTokenRun<'a, 'b> {
+    arch: &'static str,
+    num_layers: usize,
+    attn: DenseAttnLayerSpec,
+    pos: usize,
+    seq_len: usize,
+    cache: &'a QwenModelCache,
+    scratch: &'a mut QwenDecodeScratch,
+    kv_cache: &'a mut [f32],
+    logits_out: Option<&'a mut [f32]>,
+    weights: &'b dyn ModelWeights,
+}
+
+fn run_dense_single_token_cached(run: DenseTokenRun<'_, '_>) -> Result<(), K3Error> {
+    let DenseTokenRun {
+        arch,
+        num_layers,
+        attn,
+        pos,
+        seq_len,
+        cache,
+        scratch,
+        kv_cache,
+        logits_out,
+        weights,
+    } = run;
+    let hidden_dim = attn.hidden_dim;
+    let layer_stride = kv_cache.len() / num_layers;
+    for layer in 0..num_layers {
+        let layer_kv = if layer_stride > 0 {
+            &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride]
+        } else {
+            &mut []
+        };
+        let layer_cache = &cache.layers[layer];
+        run_dense_attention_sublayer_cached(
+            arch,
+            attn,
+            layer,
+            pos,
+            seq_len,
+            layer_cache,
+            scratch,
+            layer_kv,
+            weights,
+            None,
+            1.0,
+        )?;
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &layer_cache.ffn_norm,
+            attn.rms_eps,
+        )?;
+        run_dense_swiglu_ffn_cached(layer, hidden_dim, attn.ffn_dim, scratch, weights)?;
+        for (h, &r) in scratch.hidden.iter_mut().zip(scratch.ffn_out.iter()) {
+            *h += r;
+        }
+    }
+    if let Some(logits) = logits_out
+        && !logits.is_empty()
+    {
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &cache.output_norm,
+            attn.rms_eps,
+        )?;
+        project_lm_head(weights, &scratch.norm_hidden, logits)?;
+    }
+    Ok(())
+}
+
+struct DenseBatchedCtx<'a, 'b> {
+    arch: &'static str,
+    num_layers: usize,
+    attn: DenseAttnLayerSpec,
+    start_pos: usize,
+    seq_end: usize,
+    total_new: usize,
+    cache: &'a QwenModelCache,
+    kv_cache: &'a mut [f32],
+    weights: &'b dyn ModelWeights,
+}
+
+fn run_dense_batched_prefill(
+    bc: &mut DenseBatchedCtx<'_, '_>,
+    input: PrefillInput<'_>,
+    mut final_logits: Option<&mut [f32]>,
+) -> Result<(), K3Error> {
+    let hidden_dim = bc.attn.hidden_dim;
+    let total_new = bc.total_new;
+    let mut bs = QwenBatchScratch::new(bc.attn, total_new.min(PREFILL_CHUNK_TOKENS));
+    let mut offset = 0usize;
+    while offset < total_new {
+        let chunk_len = (total_new - offset).min(PREFILL_CHUNK_TOKENS);
+        embed_prefill_chunk(
+            &mut bs.hidden[..chunk_len * hidden_dim],
+            PrefillInput {
+                soft_embeds: input.soft_embeds,
+                num_soft: input.num_soft,
+                prompt: input.prompt,
+            },
+            offset,
+            chunk_len,
+            hidden_dim,
+            bc.weights,
+        )?;
+        let layer_stride = bc.kv_cache.len() / bc.num_layers;
+        for layer in 0..bc.num_layers {
+            let layer_kv = if layer_stride > 0 {
+                &mut bc.kv_cache[layer * layer_stride..(layer + 1) * layer_stride]
+            } else {
+                &mut []
+            };
+            let layer_cache = &bc.cache.layers[layer];
+            run_batched_dense_attention_layer(
+                bc.arch,
+                bc.attn,
+                layer,
+                chunk_len,
+                bc.start_pos + offset,
+                bc.seq_end,
+                layer_cache,
+                &mut bs,
+                layer_kv,
+                bc.weights,
+            )?;
+            run_batched_dense_swiglu_layer(
+                bc.attn,
+                layer,
+                chunk_len,
+                layer_cache,
+                &mut bs,
+                bc.weights,
+            )?;
+        }
+        if offset + chunk_len == total_new
+            && let Some(logits) = final_logits.as_deref_mut()
+        {
+            let last_hidden = &bs.hidden[(chunk_len - 1) * hidden_dim..chunk_len * hidden_dim];
+            let normed_last = &mut bs.norm[..hidden_dim];
+            rmsnorm(
+                normed_last,
+                last_hidden,
+                &bc.cache.output_norm,
+                bc.attn.rms_eps,
+            )?;
+            project_lm_head(bc.weights, normed_last, logits)?;
+        }
+        offset += chunk_len;
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_standard_dense_prefill(
+    arch: &'static str,
+    num_layers: usize,
+    attn: DenseAttnLayerSpec,
+    ctx: &mut ExecutionContext<'_>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    validate_model_weights_adr023(arch, weights)?;
+    validate_dense_spec(arch, num_layers, attn)?;
+
+    let hidden_dim = attn.hidden_dim;
+    let prompt = ctx
+        .jump_forward_tokens()
+        .unwrap_or_else(|| ctx.prompt_tokens())
+        .to_vec();
+    let bounds = validate_prefill_bounds(ctx, arch, hidden_dim)?;
+    let (soft_owned, num_soft) = (bounds.soft_embeds.map(<[f32]>::to_vec), bounds.num_soft);
+    let start_pos = bounds.start_pos;
+    let seq_end = bounds.seq_end;
+    let total_new = num_soft + prompt.len();
+
+    let cache = get_or_build_model_cache(
+        QwenCacheSpec {
+            arch,
+            num_layers,
+            hidden_dim,
+            n_heads_q: attn.n_heads_q,
+            n_heads_kv: attn.n_heads_kv,
+            head_dim: attn.head_dim,
+            use_qkv_bias: attn.use_qkv_bias,
+            use_qk_norm: attn.use_qk_norm,
+            qwen35_full_interval: None,
+            num_experts: None,
+            mla: None,
+        },
+        weights,
+    )?;
+
+    let compute_logits = ctx.compute_logits();
+    let mut final_logits = if compute_logits {
+        vec![0.0_f32; ctx.logits().len()]
+    } else {
+        Vec::new()
+    };
+
+    let input = PrefillInput {
+        soft_embeds: soft_owned.as_deref(),
+        num_soft,
+        prompt: &prompt,
+    };
+    if total_new == 1 {
+        let mut scratch = QwenDecodeScratch::new(attn);
+        embed_prefill_chunk(&mut scratch.hidden, input, 0, 1, hidden_dim, weights)?;
+        run_dense_single_token_cached(DenseTokenRun {
+            arch,
+            num_layers,
+            attn,
+            pos: start_pos,
+            seq_len: seq_end,
+            cache: &cache,
+            scratch: &mut scratch,
+            kv_cache: ctx.kv_cache_mut(),
+            logits_out: compute_logits.then_some(&mut final_logits[..]),
+            weights,
+        })?;
+    } else {
+        run_dense_batched_prefill(
+            &mut DenseBatchedCtx {
+                arch,
+                num_layers,
+                attn,
+                start_pos,
+                seq_end,
+                total_new,
+                cache: &cache,
+                kv_cache: ctx.kv_cache_mut(),
+                weights,
+            },
+            input,
+            compute_logits.then_some(&mut final_logits[..]),
+        )?;
+    }
+
+    if compute_logits {
+        ctx.logits_mut().copy_from_slice(&final_logits);
+    }
+    ctx.advance_position(total_new)?;
+    Ok(())
+}
+
+pub(crate) fn execute_standard_dense_decode(
+    arch: &'static str,
+    num_layers: usize,
+    attn: DenseAttnLayerSpec,
+    ctx: &mut ExecutionContext<'_>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    validate_model_weights_adr023(arch, weights)?;
+    validate_dense_spec(arch, num_layers, attn)?;
+
+    let tok = ctx
+        .decode_token()
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: "decode_step called without a staged decode token".to_owned(),
+        })?;
+    let pos = ctx.position();
+    let seq_len = pos + 1;
+    let hidden_dim = attn.hidden_dim;
+
+    let cache = get_or_build_model_cache(
+        QwenCacheSpec {
+            arch,
+            num_layers,
+            hidden_dim,
+            n_heads_q: attn.n_heads_q,
+            n_heads_kv: attn.n_heads_kv,
+            head_dim: attn.head_dim,
+            use_qkv_bias: attn.use_qkv_bias,
+            use_qk_norm: attn.use_qk_norm,
+            qwen35_full_interval: None,
+            num_experts: None,
+            mla: None,
+        },
+        weights,
+    )?;
+
+    let mut scratch = QwenDecodeScratch::new(attn);
+    embed_token_into(tok, &mut scratch.hidden, weights)?;
+    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
+    run_dense_single_token_cached(DenseTokenRun {
+        arch,
+        num_layers,
+        attn,
+        pos,
+        seq_len,
+        cache: &cache,
+        scratch: &mut scratch,
+        kv_cache: ctx.kv_cache_mut(),
+        logits_out: Some(&mut step_logits[..]),
+        weights,
+    })?;
+    ctx.logits_mut().copy_from_slice(&step_logits);
+    ctx.advance_position(1)?;
+    Ok(())
 }
 
 struct QkvTensors {

@@ -9,9 +9,8 @@
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelMetadata, ModelWeights, QuantType};
 
 use crate::common::{
-    DenseAttnLayerSpec, embed_token, execute_standard_token_with_ffn, is_supported_quant,
-    run_decode_with, run_dense_swiglu_ffn, run_prefill_with_hidden,
-    validate_model_quant_and_adr023,
+    DenseAttnLayerSpec, execute_standard_dense_decode, execute_standard_dense_prefill,
+    is_supported_quant, validate_model_quant_and_adr023,
 };
 
 /// Configuration for `Qwen2Recipe` (`qwen2`, `qwen2.5`, and `Qwen2-VL`/`Qwen2.5-VL` dense checkpoints).
@@ -104,29 +103,7 @@ impl ArchRecipe for Qwen2Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let attn = self.attn_spec();
-        run_prefill_with_hidden(
-            ctx,
-            "qwen2",
-            self.hidden_dim,
-            weights,
-            |hidden, pos, seq_len, kv, logits| {
-                execute_standard_token_with_ffn(
-                    "qwen2",
-                    self.num_layers,
-                    attn,
-                    hidden,
-                    pos,
-                    seq_len,
-                    kv,
-                    logits,
-                    weights,
-                    |layer, norm_in| {
-                        run_dense_swiglu_ffn(layer, self.hidden_dim, self.ffn_dim, norm_in, weights)
-                    },
-                )
-            },
-        )
+        execute_standard_dense_prefill("qwen2", self.num_layers, self.attn_spec(), ctx, weights)
     }
 
     fn decode_step(
@@ -134,24 +111,7 @@ impl ArchRecipe for Qwen2Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let attn = self.attn_spec();
-        run_decode_with(ctx, "qwen2", |token_id, pos, kv, logits| {
-            let hidden = embed_token(token_id, self.hidden_dim, weights)?;
-            execute_standard_token_with_ffn(
-                "qwen2",
-                self.num_layers,
-                attn,
-                hidden,
-                pos,
-                pos + 1,
-                kv,
-                logits,
-                weights,
-                |layer, norm_in| {
-                    run_dense_swiglu_ffn(layer, self.hidden_dim, self.ffn_dim, norm_in, weights)
-                },
-            )
-        })
+        execute_standard_dense_decode("qwen2", self.num_layers, self.attn_spec(), ctx, weights)
     }
 }
 
@@ -242,29 +202,7 @@ impl ArchRecipe for Qwen3Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let attn = self.attn_spec();
-        run_prefill_with_hidden(
-            ctx,
-            "qwen3",
-            self.hidden_dim,
-            weights,
-            |hidden, pos, seq_len, kv, logits| {
-                execute_standard_token_with_ffn(
-                    "qwen3",
-                    self.num_layers,
-                    attn,
-                    hidden,
-                    pos,
-                    seq_len,
-                    kv,
-                    logits,
-                    weights,
-                    |layer, norm_in| {
-                        run_dense_swiglu_ffn(layer, self.hidden_dim, self.ffn_dim, norm_in, weights)
-                    },
-                )
-            },
-        )
+        execute_standard_dense_prefill("qwen3", self.num_layers, self.attn_spec(), ctx, weights)
     }
 
     fn decode_step(
@@ -272,23 +210,6 @@ impl ArchRecipe for Qwen3Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let attn = self.attn_spec();
-        run_decode_with(ctx, "qwen3", |token_id, pos, kv, logits| {
-            let hidden = embed_token(token_id, self.hidden_dim, weights)?;
-            execute_standard_token_with_ffn(
-                "qwen3",
-                self.num_layers,
-                attn,
-                hidden,
-                pos,
-                pos + 1,
-                kv,
-                logits,
-                weights,
-                |layer, norm_in| {
-                    run_dense_swiglu_ffn(layer, self.hidden_dim, self.ffn_dim, norm_in, weights)
-                },
-            )
-        })
+        execute_standard_dense_decode("qwen3", self.num_layers, self.attn_spec(), ctx, weights)
     }
 }

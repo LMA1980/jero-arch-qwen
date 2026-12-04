@@ -3,13 +3,17 @@
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
 
+use crate::cache::{QwenCacheSpec, QwenLayerCache, QwenModelCache, get_or_build_model_cache};
 use crate::common::{
-    DenseAttnLayerSpec, bounds_err, embed_token, even_head_dim, is_supported_quant,
-    project_lm_head, project_required, read_required_1d_f32, rmsnorm_standard, run_decode_with,
-    run_dense_attention_sublayer, run_prefill_with_hidden,
+    DenseAttnLayerSpec, PrefillInput, QwenDecodeScratch, bounds_err, embed_prefill_chunk,
+    embed_token_into, ensure_quant_supported, even_head_dim, is_supported_quant,
+    matvec_prequant_any, project_lm_head, project_required, resolve_tensor,
+    run_dense_attention_sublayer_cached, validate_prefill_bounds,
 };
-use crate::kernels_compat::gated_deltanet_step;
-use crate::qwen3_moe::{MoeLayerConfig, run_layer_moe_or_dense_ffn};
+use crate::kernels_compat::{
+    PreQuantBuffers, gated_deltanet_step, prepare_prequant_for_views, rmsnorm,
+};
+use crate::qwen3_moe::{MoeLayerConfig, MoeScratch, run_layer_moe_or_dense_ffn_cached};
 
 /// Dense `Qwen3.5` (`qwen35`) recipe with 3:1 interleaved `Gated-DeltaNet` linear attention
 /// and full `QK-norm` `GQA` layers.
@@ -171,41 +175,12 @@ fn project_deltanet_inputs(
     layer: usize,
     norm_hidden: &[f32],
     max_state_elems: usize,
+    prequant: &mut PreQuantBuffers,
     weights: &dyn ModelWeights,
 ) -> Result<DeltaNetStepInputs, K3Error> {
     let head_d_even = even_head_dim(spec.head_dim);
-    let n_q = spec.n_heads_q;
-    let n_kv = spec.n_heads_kv;
-    let q_dim = n_q * head_d_even;
-    let kv_dim = n_kv * head_d_even;
-
-    let q = project_required(
-        weights,
-        &format!("blk.{layer}.attn_q.weight"),
-        &[&format!("model.layers.{layer}.self_attn.q_proj.weight")],
-        norm_hidden,
-        q_dim,
-        "qwen35",
-    )?;
-    let k_raw = project_required(
-        weights,
-        &format!("blk.{layer}.attn_k.weight"),
-        &[&format!("model.layers.{layer}.self_attn.k_proj.weight")],
-        norm_hidden,
-        kv_dim,
-        "qwen35",
-    )?;
-    let v_raw = project_required(
-        weights,
-        &format!("blk.{layer}.attn_v.weight"),
-        &[&format!("model.layers.{layer}.self_attn.v_proj.weight")],
-        norm_hidden,
-        kv_dim,
-        "qwen35",
-    )?;
-    let k = repeat_kv_for_q_heads(&k_raw, n_q, n_kv, head_d_even);
-    let v = repeat_kv_for_q_heads(&v_raw, n_q, n_kv, head_d_even);
-
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
     let (eff_heads, eff_head_dim) = choose_deltanet_geometry(q_dim, head_d_even, max_state_elems);
     let state_len = eff_heads * eff_head_dim * eff_head_dim;
     if max_state_elems < state_len {
@@ -220,22 +195,57 @@ fn project_deltanet_inputs(
         ));
     }
 
-    let raw_decay = project_required(
+    let q_view = resolve_tensor(
+        weights,
+        &format!("blk.{layer}.attn_q.weight"),
+        &[&format!("model.layers.{layer}.self_attn.q_proj.weight")],
+    )?;
+    let k_view = resolve_tensor(
+        weights,
+        &format!("blk.{layer}.attn_k.weight"),
+        &[&format!("model.layers.{layer}.self_attn.k_proj.weight")],
+    )?;
+    let v_view = resolve_tensor(
+        weights,
+        &format!("blk.{layer}.attn_v.weight"),
+        &[&format!("model.layers.{layer}.self_attn.v_proj.weight")],
+    )?;
+    let decay_view = resolve_tensor(
         weights,
         &format!("blk.{layer}.ssm_a.weight"),
         &[&format!("blk.{layer}.ssm_a")],
-        norm_hidden,
-        eff_heads,
-        "qwen35",
     )?;
-    let raw_beta = project_required(
+    let beta_view = resolve_tensor(
         weights,
         &format!("blk.{layer}.ssm_beta.weight"),
         &[&format!("blk.{layer}.ssm_beta")],
-        norm_hidden,
-        eff_heads,
-        "qwen35",
     )?;
+    for v in [&q_view, &k_view, &v_view, &decay_view, &beta_view] {
+        ensure_quant_supported("qwen35", v)?;
+    }
+
+    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
+        norm_hidden,
+        &[&q_view, &k_view, &v_view, &decay_view, &beta_view],
+        prequant,
+    )?;
+
+    let mut q = vec![0.0_f32; q_dim];
+    let mut k_raw = vec![0.0_f32; kv_dim];
+    let mut v_raw = vec![0.0_f32; kv_dim];
+    let mut raw_decay = vec![0.0_f32; eff_heads];
+    let mut raw_beta = vec![0.0_f32; eff_heads];
+    for (out, view) in [
+        (&mut q[..], &q_view),
+        (&mut k_raw[..], &k_view),
+        (&mut v_raw[..], &v_view),
+        (&mut raw_decay[..], &decay_view),
+        (&mut raw_beta[..], &beta_view),
+    ] {
+        matvec_prequant_any(out, view, norm_hidden, prequant, has_q8k, has_q8_0)?;
+    }
+    let k = repeat_kv_for_q_heads(&k_raw, spec.n_heads_q, spec.n_heads_kv, head_d_even);
+    let v = repeat_kv_for_q_heads(&v_raw, spec.n_heads_q, spec.n_heads_kv, head_d_even);
 
     Ok(DeltaNetStepInputs {
         q,
@@ -253,22 +263,27 @@ fn run_gated_deltanet_sublayer(
     spec: DenseAttnLayerSpec,
     layer: usize,
     pos: usize,
-    hidden: &mut [f32],
+    layer_cache: &QwenLayerCache,
+    scratch: &mut QwenDecodeScratch,
     layer_kv: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    let hidden_dim = hidden.len();
-    let attn_norm_w = read_required_1d_f32(
-        weights,
-        &format!("blk.{layer}.attn_norm.weight"),
-        &[&format!("model.layers.{layer}.input_layernorm.weight")],
-        hidden_dim,
-        "qwen35",
+    let hidden_dim = spec.hidden_dim;
+    rmsnorm(
+        &mut scratch.norm_hidden,
+        &scratch.hidden,
+        &layer_cache.attn_norm,
+        spec.rms_eps,
     )?;
-    let mut norm_hidden = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut norm_hidden, hidden, &attn_norm_w, spec.rms_eps)?;
 
-    let inputs = project_deltanet_inputs(spec, layer, &norm_hidden, layer_kv.len(), weights)?;
+    let inputs = project_deltanet_inputs(
+        spec,
+        layer,
+        &scratch.norm_hidden,
+        layer_kv.len(),
+        &mut scratch.prequant,
+        weights,
+    )?;
     let mut out = vec![0.0_f32; inputs.q.len()];
     let state = &mut layer_kv[..inputs.state_len];
     if pos == 0 {
@@ -294,27 +309,13 @@ fn run_gated_deltanet_sublayer(
         hidden_dim,
         "qwen35",
     )?;
-    for (h, &r) in hidden.iter_mut().zip(proj_attn.iter()) {
+    for (h, &r) in scratch.hidden.iter_mut().zip(proj_attn.iter()) {
         *h += r;
     }
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared Gated-DeltaNet + full-attention Qwen3.5 step supporting Layer-0 soft prompts"
-)]
-fn execute_qwen35_token_with_hidden(
-    arch: &str,
-    base: &Qwen35Recipe,
-    moe: Option<MoeLayerConfig>,
-    mut hidden: Vec<f32>,
-    pos: usize,
-    seq_len: usize,
-    kv_cache: &mut [f32],
-    logits: &mut [f32],
-    weights: &dyn ModelWeights,
-) -> Result<(), K3Error> {
+fn validate_qwen35_spec(arch: &str, base: &Qwen35Recipe) -> Result<DenseAttnLayerSpec, K3Error> {
     if base.num_layers == 0
         || base.hidden_dim == 0
         || base.n_heads_q == 0
@@ -328,87 +329,235 @@ fn execute_qwen35_token_with_hidden(
             reason: "Qwen35Recipe contains zero or non-finite geometry parameters".to_owned(),
         });
     }
-    if hidden.len() != base.hidden_dim {
-        return Err(K3Error::CapabilityMismatch {
-            architecture: arch.to_owned(),
-            reason: format!(
-                "layer-0 hidden length {} does not match hidden_dim {}",
-                hidden.len(),
-                base.hidden_dim
-            ),
-        });
-    }
-
-    let layers = base.num_layers;
-    let hidden_dim = base.hidden_dim;
-    let eps = base.rms_eps;
-    let spec = DenseAttnLayerSpec {
-        hidden_dim,
+    Ok(DenseAttnLayerSpec {
+        hidden_dim: base.hidden_dim,
         ffn_dim: base.ffn_dim,
         n_heads_q: base.n_heads_q,
         n_heads_kv: base.n_heads_kv,
         head_dim: base.head_dim,
-        rms_eps: eps,
+        rms_eps: base.rms_eps,
         rope_theta: base.rope_theta,
         use_qkv_bias: false,
         use_qk_norm: true,
-    };
+    })
+}
 
+fn qwen35_cache_spec(
+    arch: &'static str,
+    base: &Qwen35Recipe,
+    num_experts: Option<usize>,
+) -> QwenCacheSpec {
+    QwenCacheSpec {
+        arch,
+        num_layers: base.num_layers,
+        hidden_dim: base.hidden_dim,
+        n_heads_q: base.n_heads_q,
+        n_heads_kv: base.n_heads_kv,
+        head_dim: base.head_dim,
+        use_qkv_bias: false,
+        use_qk_norm: true,
+        qwen35_full_interval: Some(base.full_attention_interval),
+        num_experts,
+        mla: None,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared Gated-DeltaNet + full-attention Qwen3.5 step with cached norms and scratch"
+)]
+fn execute_qwen35_token_cached(
+    arch: &str,
+    base: &Qwen35Recipe,
+    spec: DenseAttnLayerSpec,
+    moe: Option<MoeLayerConfig>,
+    pos: usize,
+    seq_len: usize,
+    cache: &QwenModelCache,
+    scratch: &mut QwenDecodeScratch,
+    moe_scratch: &mut MoeScratch,
+    kv_cache: &mut [f32],
+    logits_out: Option<&mut [f32]>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let layers = base.num_layers;
+    let eps = base.rms_eps;
     let layer_stride = kv_cache.len() / layers;
+
     for layer in 0..layers {
         let layer_kv = &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride];
+        let layer_cache = &cache.layers[layer];
         let force_deltanet = weights.contains_tensor(&format!("blk.{layer}.ssm_a.weight"))
             || weights.contains_tensor(&format!("blk.{layer}.ssm_a"));
         let is_full = !force_deltanet && base.is_full_attention_layer(layer);
         if is_full {
-            run_dense_attention_sublayer(
+            run_dense_attention_sublayer_cached(
+                arch,
                 spec,
                 layer,
                 pos,
                 seq_len,
-                &mut hidden,
+                layer_cache,
+                scratch,
                 layer_kv,
                 weights,
+                None,
+                1.0,
             )?;
         } else {
-            run_gated_deltanet_sublayer(spec, layer, pos, &mut hidden, layer_kv, weights)?;
+            run_gated_deltanet_sublayer(spec, layer, pos, layer_cache, scratch, layer_kv, weights)?;
         }
 
-        let ffn_norm_w = read_required_1d_f32(
-            weights,
-            &format!("blk.{layer}.ffn_norm.weight"),
-            &[&format!(
-                "model.layers.{layer}.post_attention_layernorm.weight"
-            )],
-            hidden_dim,
-            arch,
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &layer_cache.ffn_norm,
+            eps,
         )?;
-        let mut norm_ffn_in = vec![0.0_f32; hidden_dim];
-        rmsnorm_standard(&mut norm_ffn_in, &hidden, &ffn_norm_w, eps)?;
-
-        let ffn_out = run_layer_moe_or_dense_ffn(
+        run_layer_moe_or_dense_ffn_cached(
             layer,
-            hidden_dim,
             base.ffn_dim,
             moe,
-            &norm_ffn_in,
+            layer_cache.exp_probs_bias.as_deref(),
+            scratch,
+            moe_scratch,
             weights,
         )?;
-        for (h, &r) in hidden.iter_mut().zip(ffn_out.iter()) {
+        for (h, &r) in scratch.hidden.iter_mut().zip(scratch.ffn_out.iter()) {
             *h += r;
         }
     }
 
-    let out_norm_w = read_required_1d_f32(
+    if let Some(logits) = logits_out
+        && !logits.is_empty()
+    {
+        rmsnorm(
+            &mut scratch.norm_hidden,
+            &scratch.hidden,
+            &cache.output_norm,
+            eps,
+        )?;
+        project_lm_head(weights, &scratch.norm_hidden, logits)?;
+    }
+    Ok(())
+}
+
+fn execute_qwen35_prefill(
+    arch: &'static str,
+    base: &Qwen35Recipe,
+    moe: Option<MoeLayerConfig>,
+    ctx: &mut ExecutionContext<'_>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let spec = validate_qwen35_spec(arch, base)?;
+    let hidden_dim = base.hidden_dim;
+    let prompt = ctx
+        .jump_forward_tokens()
+        .unwrap_or_else(|| ctx.prompt_tokens())
+        .to_vec();
+    let bounds = validate_prefill_bounds(ctx, arch, hidden_dim)?;
+    let (soft_owned, num_soft) = (bounds.soft_embeds.map(<[f32]>::to_vec), bounds.num_soft);
+    let start_pos = bounds.start_pos;
+    let seq_end = bounds.seq_end;
+    let total_new = num_soft + prompt.len();
+
+    let cache = get_or_build_model_cache(
+        qwen35_cache_spec(arch, base, moe.map(|m| m.num_experts)),
         weights,
-        "output_norm.weight",
-        &["model.norm.weight"],
-        hidden_dim,
-        arch,
     )?;
-    let mut normed_final = vec![0.0_f32; hidden_dim];
-    rmsnorm_standard(&mut normed_final, &hidden, &out_norm_w, eps)?;
-    project_lm_head(weights, &normed_final, logits)
+    let mut scratch = QwenDecodeScratch::new(spec);
+    let mut moe_scratch = moe.map_or_else(
+        || MoeScratch::new(hidden_dim, 0, 0),
+        |m| MoeScratch::new(hidden_dim, m.expert_ffn_dim, m.num_experts),
+    );
+
+    let compute_logits = ctx.compute_logits();
+    let mut final_logits = if compute_logits {
+        vec![0.0_f32; ctx.logits().len()]
+    } else {
+        Vec::new()
+    };
+
+    for step_idx in 0..total_new {
+        embed_prefill_chunk(
+            &mut scratch.hidden,
+            PrefillInput {
+                soft_embeds: soft_owned.as_deref(),
+                num_soft,
+                prompt: &prompt,
+            },
+            step_idx,
+            1,
+            hidden_dim,
+            weights,
+        )?;
+        let is_last = step_idx + 1 == total_new;
+        execute_qwen35_token_cached(
+            arch,
+            base,
+            spec,
+            moe,
+            start_pos + step_idx,
+            seq_end,
+            &cache,
+            &mut scratch,
+            &mut moe_scratch,
+            ctx.kv_cache_mut(),
+            (is_last && compute_logits).then_some(&mut final_logits[..]),
+            weights,
+        )?;
+    }
+
+    if compute_logits {
+        ctx.logits_mut().copy_from_slice(&final_logits);
+    }
+    ctx.advance_position(total_new)?;
+    Ok(())
+}
+
+fn execute_qwen35_decode(
+    arch: &'static str,
+    base: &Qwen35Recipe,
+    moe: Option<MoeLayerConfig>,
+    ctx: &mut ExecutionContext<'_>,
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let spec = validate_qwen35_spec(arch, base)?;
+    let tok = ctx
+        .decode_token()
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: "decode_step called without a staged decode token".to_owned(),
+        })?;
+    let pos = ctx.position();
+    let cache = get_or_build_model_cache(
+        qwen35_cache_spec(arch, base, moe.map(|m| m.num_experts)),
+        weights,
+    )?;
+    let mut scratch = QwenDecodeScratch::new(spec);
+    let mut moe_scratch = moe.map_or_else(
+        || MoeScratch::new(base.hidden_dim, 0, 0),
+        |m| MoeScratch::new(base.hidden_dim, m.expert_ffn_dim, m.num_experts),
+    );
+    embed_token_into(tok, &mut scratch.hidden, weights)?;
+    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
+    execute_qwen35_token_cached(
+        arch,
+        base,
+        spec,
+        moe,
+        pos,
+        pos + 1,
+        &cache,
+        &mut scratch,
+        &mut moe_scratch,
+        ctx.kv_cache_mut(),
+        Some(&mut step_logits[..]),
+        weights,
+    )?;
+    ctx.logits_mut().copy_from_slice(&step_logits);
+    ctx.advance_position(1)?;
+    Ok(())
 }
 
 impl ArchRecipe for Qwen35Recipe {
@@ -429,17 +578,7 @@ impl ArchRecipe for Qwen35Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        run_prefill_with_hidden(
-            ctx,
-            "qwen35",
-            self.hidden_dim,
-            weights,
-            |hidden, pos, seq_len, kv, logits| {
-                execute_qwen35_token_with_hidden(
-                    "qwen35", self, None, hidden, pos, seq_len, kv, logits, weights,
-                )
-            },
-        )
+        execute_qwen35_prefill("qwen35", self, None, ctx, weights)
     }
 
     fn decode_step(
@@ -447,20 +586,7 @@ impl ArchRecipe for Qwen35Recipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        run_decode_with(ctx, "qwen35", |token_id, pos, kv, logits| {
-            let hidden = embed_token(token_id, self.hidden_dim, weights)?;
-            execute_qwen35_token_with_hidden(
-                "qwen35",
-                self,
-                None,
-                hidden,
-                pos,
-                pos + 1,
-                kv,
-                logits,
-                weights,
-            )
-        })
+        execute_qwen35_decode("qwen35", self, None, ctx, weights)
     }
 }
 
@@ -482,26 +608,7 @@ impl ArchRecipe for Qwen35MoeRecipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let moe = self.moe_cfg();
-        run_prefill_with_hidden(
-            ctx,
-            "qwen35moe",
-            self.base.hidden_dim,
-            weights,
-            |hidden, pos, seq_len, kv, logits| {
-                execute_qwen35_token_with_hidden(
-                    "qwen35moe",
-                    &self.base,
-                    Some(moe),
-                    hidden,
-                    pos,
-                    seq_len,
-                    kv,
-                    logits,
-                    weights,
-                )
-            },
-        )
+        execute_qwen35_prefill("qwen35moe", &self.base, Some(self.moe_cfg()), ctx, weights)
     }
 
     fn decode_step(
@@ -509,20 +616,6 @@ impl ArchRecipe for Qwen35MoeRecipe {
         ctx: &mut ExecutionContext<'_>,
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
-        let moe = self.moe_cfg();
-        run_decode_with(ctx, "qwen35moe", |token_id, pos, kv, logits| {
-            let hidden = embed_token(token_id, self.base.hidden_dim, weights)?;
-            execute_qwen35_token_with_hidden(
-                "qwen35moe",
-                &self.base,
-                Some(moe),
-                hidden,
-                pos,
-                pos + 1,
-                kv,
-                logits,
-                weights,
-            )
-        })
+        execute_qwen35_decode("qwen35moe", &self.base, Some(self.moe_cfg()), ctx, weights)
     }
 }
