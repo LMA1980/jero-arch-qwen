@@ -422,7 +422,15 @@ pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> R
     validate_matvec_dimensions(weights, out.len(), input.len())?;
 
     #[cfg(not(miri))]
-    if out.len() >= 64 && weights.shape().len() == 2 && weights.quant().scale_trailer_bytes() == 0 {
+    if out.len() >= 64
+        && weights.shape().len() == 2
+        && weights.quant().scale_trailer_bytes() == 0
+        && !(cfg!(feature = "with-kernels")
+            && matches!(
+                weights.quant(),
+                QuantType::F16 | QuantType::BF16 | QuantType::I2_S
+            ))
+    {
         let n_threads = rayon::current_num_threads();
         if n_threads > 1 {
             let chunk_rows = out.len().div_ceil(n_threads).clamp(16, 2048);
