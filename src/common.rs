@@ -9,8 +9,8 @@ use crate::cache::{QwenCacheSpec, QwenLayerCache, QwenModelCache, get_or_build_m
 use crate::kernels_compat::{
     PreQuantBuffers, apply_rope, dequantize_row, dispatch_non_f32_matvec, dot_product_f32,
     gqa_causal_attention, gqa_causal_attention_prefill,
-    is_supported_quant as compat_is_supported_quant, prepare_prequant_for_views, rmsnorm, swiglu,
-    try_matmul_quant_parallel, try_matvec_prequant,
+    is_supported_quant as compat_is_supported_quant, rmsnorm, swiglu, try_matmul_prequant_parallel,
+    try_matmul_quant_parallel,
 };
 
 /// Returns `true` if `quant` is supported by the Qwen / `DeepSeek2` execution backend.
@@ -250,14 +250,30 @@ pub(crate) fn read_required_matrix_f32(
             ),
         ));
     }
-    if view.quant() == QuantType::F32 || expected_len % view.quant().block_elements() == 0 {
+    if view.quant() == QuantType::F32 {
         return decode_view_elements_f32(&view, expected_len, architecture);
     }
 
+    let block_elems = view.quant().block_elements();
     let shape = view.shape();
     let row_len = match shape {
-        [cols, ..] if *cols > 0 && expected_len % *cols == 0 => *cols,
-        _ => expected_len,
+        [d0, d1] if *d0 > 0 && expected_len % *d0 == 0 && *d0 % block_elems == 0 => *d0,
+        [d0, d1] if *d1 > 0 && expected_len % *d1 == 0 && *d1 % block_elems == 0 => *d1,
+        [d0, ..] if *d0 > 0 && expected_len % *d0 == 0 && *d0 % block_elems == 0 => *d0,
+        _ if expected_len % block_elems == 0 => expected_len,
+        _ => {
+            return Err(bounds_err(
+                view.name(),
+                view.offset(),
+                view.byte_len(),
+                view.as_bytes().len(),
+                format!(
+                    "tensor '{}' shape {shape:?} is not divisible by {} block size {block_elems}",
+                    view.name(),
+                    view.quant()
+                ),
+            ));
+        }
     };
     let row_count = expected_len / row_len;
     let mut out = vec![0.0_f32; expected_len];
@@ -421,6 +437,13 @@ fn matvec_any_slice(
 pub fn matvec_any(out: &mut [f32], weights: &TensorView<'_>, input: &[f32]) -> Result<(), K3Error> {
     validate_matvec_dimensions(weights, out.len(), input.len())?;
 
+    if weights.quant() != QuantType::F32
+        && !matches!(weights.quant(), QuantType::F16 | QuantType::BF16)
+        && try_matmul_quant_parallel(out, weights, input, 1)?
+    {
+        return Ok(());
+    }
+
     #[cfg(not(miri))]
     if out.len() >= 64
         && weights.shape().len() == 2
@@ -478,23 +501,20 @@ pub(crate) fn matvec_prequant_any(
     out: &mut [f32],
     weights: &TensorView<'_>,
     input: &[f32],
-    prequant: &PreQuantBuffers,
-    has_q8k: bool,
-    has_q8_0: bool,
+    prequant: &mut PreQuantBuffers,
 ) -> Result<(), K3Error> {
-    if has_q8k || has_q8_0 {
-        validate_matvec_dimensions(weights, out.len(), input.len())?;
-        if let Some(res) = try_matvec_prequant(out, weights, prequant, has_q8k, has_q8_0) {
-            return res;
-        }
+    validate_matvec_dimensions(weights, out.len(), input.len())?;
+    if try_matmul_prequant_parallel(out, weights, input, prequant, 1)? {
+        return Ok(());
     }
     matvec_any(out, weights, input)
 }
 
-pub(crate) fn matmul_any(
+pub(crate) fn matmul_prequant_any(
     out: &mut [f32],
     weights: &TensorView<'_>,
     inputs: &[f32],
+    prequant: &mut PreQuantBuffers,
     m: usize,
 ) -> Result<(), K3Error> {
     if m == 0 || out.is_empty() || inputs.is_empty() || out.len() % m != 0 || inputs.len() % m != 0
@@ -514,11 +534,11 @@ pub(crate) fn matmul_any(
     let out_dim = out.len() / m;
     let in_dim = inputs.len() / m;
     validate_matvec_dimensions(weights, out_dim, in_dim)?;
+    if try_matmul_prequant_parallel(out, weights, inputs, prequant, m)? {
+        return Ok(());
+    }
     if m == 1 {
         return matvec_any(out, weights, inputs);
-    }
-    if try_matmul_quant_parallel(out, weights, inputs, m)? {
-        return Ok(());
     }
     for (out_row, in_row) in out
         .chunks_exact_mut(out_dim)
@@ -750,7 +770,7 @@ pub fn rmsnorm_standard(
     rmsnorm(output, input, weight, eps)
 }
 
-fn apply_per_head_rmsnorm_into(
+pub(crate) fn apply_per_head_rmsnorm_into(
     heads: &mut [f32],
     head_dim: usize,
     weight: &[f32],
@@ -871,6 +891,7 @@ fn slice_and_matvec_lm_head(
     normed_final: &[f32],
     weight_rows: usize,
     is_gguf_layout: bool,
+    prequant: &mut PreQuantBuffers,
 ) -> Result<(), K3Error> {
     if logits.len() > weight_rows {
         return Err(bounds_err(
@@ -885,11 +906,11 @@ fn slice_and_matvec_lm_head(
         ));
     }
     if logits.len() == weight_rows {
-        return matvec_any(logits, view, normed_final);
+        return matvec_prequant_any(logits, view, normed_final, prequant);
     }
     if is_gguf_layout {
         let sub_view = view.slice_rows(0, logits.len())?;
-        return matvec_any(logits, &sub_view, normed_final);
+        return matvec_prequant_any(logits, &sub_view, normed_final, prequant);
     }
     let hidden_dim = normed_final.len();
     let block_elems = view.quant().block_elements();
@@ -908,24 +929,14 @@ fn slice_and_matvec_lm_head(
     let sliced_shape = [logits.len(), hidden_dim];
     let sub_view =
         TensorView::from_bytes(view.name(), view.quant(), &sliced_shape, 0, view.as_bytes())?;
-    matvec_any(logits, &sub_view, normed_final)
+    matvec_prequant_any(logits, &sub_view, normed_final, prequant)
 }
 
-/// Projects `normed_final` through `output.weight` / `lm_head.weight` or tied `token_embd.weight` /
-/// `model.embed_tokens.weight` into `logits`.
-///
-/// Returns `Ok(())` immediately if `logits` is empty (e.g. intermediate prefill chunks where
-/// logits materialization is skipped). Otherwise enforces ADR-045 fail-closed lookup and supports
-/// zero-copy row slicing when the weight table has more rows than `logits.len()`.
-///
-/// # Errors
-///
-/// Returns [`K3Error::TensorBoundsError`] or [`K3Error::CapabilityMismatch`] if the LM head
-/// tensor is missing, dimension-mismatched, or uses an unsupported quantization format.
-pub fn project_lm_head(
+pub(crate) fn project_lm_head_prequant(
     weights: &dyn ModelWeights,
     normed_final: &[f32],
     logits: &mut [f32],
+    prequant: &mut PreQuantBuffers,
 ) -> Result<(), K3Error> {
     if logits.is_empty() {
         return Ok(());
@@ -966,11 +977,12 @@ pub fn project_lm_head(
         ));
     }
 
+    prequant.begin_batch(1, hidden_dim);
     if shape[0] == hidden_dim && shape[1] > 0 {
-        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[1], true);
+        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[1], true, prequant);
     }
     if shape[1] == hidden_dim && shape[0] > 0 {
-        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[0], false);
+        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[0], false, prequant);
     }
 
     Err(bounds_err(
@@ -983,6 +995,26 @@ pub fn project_lm_head(
             view.name()
         ),
     ))
+}
+
+/// Projects `normed_final` through `output.weight` / `lm_head.weight` or tied `token_embd.weight` /
+/// `model.embed_tokens.weight` into `logits`.
+///
+/// Returns `Ok(())` immediately if `logits` is empty (e.g. intermediate prefill chunks where
+/// logits materialization is skipped). Otherwise enforces ADR-045 fail-closed lookup and supports
+/// zero-copy row slicing when the weight table has more rows than `logits.len()`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] or [`K3Error::CapabilityMismatch`] if the LM head
+/// tensor is missing, dimension-mismatched, or uses an unsupported quantization format.
+pub fn project_lm_head(
+    weights: &dyn ModelWeights,
+    normed_final: &[f32],
+    logits: &mut [f32],
+) -> Result<(), K3Error> {
+    let mut prequant = PreQuantBuffers::with_capacity(normed_final.len());
+    project_lm_head_prequant(weights, normed_final, logits, &mut prequant)
 }
 
 /// Adds `bias_name` to `target` if the tensor is present in `weights`, failing closed if the
@@ -1189,6 +1221,7 @@ pub(crate) struct QwenBatchScratch {
     pub(crate) up: Vec<f32>,
     pub(crate) act: Vec<f32>,
     pub(crate) head_tmp: Vec<f32>,
+    pub(crate) prequant: PreQuantBuffers,
     pub(crate) scores_scratch: Vec<f32>,
 }
 
@@ -1197,6 +1230,7 @@ impl QwenBatchScratch {
         let hd_even = even_head_dim(spec.head_dim);
         let q_dim = spec.n_heads_q * hd_even;
         let kv_dim = spec.n_heads_kv * hd_even;
+        let max_cols = spec.hidden_dim.max(spec.ffn_dim).max(q_dim);
         Self {
             hidden: vec![0.0_f32; max_m * spec.hidden_dim],
             norm: vec![0.0_f32; max_m * spec.hidden_dim],
@@ -1209,7 +1243,68 @@ impl QwenBatchScratch {
             up: vec![0.0_f32; max_m * spec.ffn_dim],
             act: vec![0.0_f32; max_m * spec.ffn_dim],
             head_tmp: vec![0.0_f32; hd_even],
+            prequant: PreQuantBuffers::with_capacity(max_cols),
             scores_scratch: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn sigmoid_f32(x: f32) -> f32 {
+    if x < -20.0 {
+        0.0_f32
+    } else if x > 20.0 {
+        1.0_f32
+    } else {
+        1.0_f32 / (1.0_f32 + (-x).exp())
+    }
+}
+
+#[inline]
+pub(crate) fn situ_activation(
+    out: &mut [f32],
+    gate: &[f32],
+    up: &[f32],
+    beta: f32,
+    linear_beta: f32,
+) -> Result<(), K3Error> {
+    if out.is_empty() || out.len() != gate.len() || out.len() != up.len() {
+        return Err(bounds_err(
+            "situ",
+            0,
+            size_of_val(out),
+            size_of_val(gate),
+            "situ activation slices must be non-empty and equal length",
+        ));
+    }
+    for ((dst, &g), &u) in out.iter_mut().zip(gate.iter()).zip(up.iter()) {
+        let bounded_g = if beta > 0.0 {
+            beta * (g / beta).tanh()
+        } else {
+            g
+        };
+        let bounded_u = if linear_beta > 0.0 {
+            linear_beta * (u / linear_beta).tanh()
+        } else {
+            u
+        };
+        *dst = bounded_g * sigmoid_f32(g) * bounded_u;
+    }
+    Ok(())
+}
+
+pub(crate) fn l2_norm_heads_inplace(heads: &mut [f32], head_dim: usize, eps: f32) {
+    if head_dim == 0 {
+        return;
+    }
+    for head in heads.chunks_exact_mut(head_dim) {
+        let sum_sq = dot_product_f32(head, head);
+        let denom = (sum_sq + eps).sqrt();
+        if denom > 0.0 && denom.is_finite() {
+            let inv = 1.0_f32 / denom;
+            for v in head {
+                *v *= inv;
+            }
         }
     }
 }
@@ -1224,7 +1319,7 @@ fn add_cached_bias(buf: &mut [f32], bias: Option<&[f32]>, width: usize) {
     }
 }
 
-fn apply_rope_batch(
+pub(crate) fn apply_rope_batch(
     buf: &mut [f32],
     n_heads: usize,
     head_dim: usize,
@@ -1239,7 +1334,7 @@ fn apply_rope_batch(
     Ok(())
 }
 
-fn norm_rows(
+pub(crate) fn norm_rows(
     out: &mut [f32],
     input: &[f32],
     weight: &[f32],
@@ -1252,7 +1347,7 @@ fn norm_rows(
     Ok(())
 }
 
-fn resolve_checked_2d<'w>(
+pub(crate) fn resolve_checked_2d<'w>(
     weights: &'w dyn ModelWeights,
     primary: &str,
     aliases: &[&str],
@@ -1395,34 +1490,24 @@ fn project_cached_qkv(
         kv_dim,
         arch,
     )?;
-    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
-        &scratch.norm_hidden,
-        &[&q_view, &k_view, &v_view],
-        &mut scratch.prequant,
-    )?;
+    scratch.prequant.begin_batch(1, hidden_dim);
     matvec_prequant_any(
         &mut scratch.q,
         &q_view,
         &scratch.norm_hidden,
-        &scratch.prequant,
-        has_q8k,
-        has_q8_0,
+        &mut scratch.prequant,
     )?;
     matvec_prequant_any(
         &mut scratch.k,
         &k_view,
         &scratch.norm_hidden,
-        &scratch.prequant,
-        has_q8k,
-        has_q8_0,
+        &mut scratch.prequant,
     )?;
     matvec_prequant_any(
         &mut scratch.v,
         &v_view,
         &scratch.norm_hidden,
-        &scratch.prequant,
-        has_q8k,
-        has_q8_0,
+        &mut scratch.prequant,
     )
 }
 
@@ -1503,7 +1588,13 @@ pub(crate) fn run_dense_attention_sublayer_cached(
         hidden_dim,
         arch,
     )?;
-    matvec_any(&mut scratch.proj_attn, &o_view, &scratch.attn_out)?;
+    scratch.prequant.begin_batch(1, q_dim);
+    matvec_prequant_any(
+        &mut scratch.proj_attn,
+        &o_view,
+        &scratch.attn_out,
+        &mut scratch.prequant,
+    )?;
     for (h, &r) in scratch.hidden.iter_mut().zip(scratch.proj_attn.iter()) {
         *h += r * residual_scale;
     }
@@ -1541,67 +1632,46 @@ pub(crate) fn run_dense_swiglu_ffn_cached(
         hidden_dim,
         "qwen",
     )?;
-    let (has_q8k, has_q8_0) = prepare_prequant_for_views(
-        &scratch.norm_hidden,
-        &[&gate_view, &up_view],
-        &mut scratch.prequant,
-    )?;
+    scratch.prequant.begin_batch(1, hidden_dim);
     matvec_prequant_any(
         &mut scratch.gate,
         &gate_view,
         &scratch.norm_hidden,
-        &scratch.prequant,
-        has_q8k,
-        has_q8_0,
+        &mut scratch.prequant,
     )?;
     matvec_prequant_any(
         &mut scratch.up,
         &up_view,
         &scratch.norm_hidden,
-        &scratch.prequant,
-        has_q8k,
-        has_q8_0,
+        &mut scratch.prequant,
     )?;
     swiglu(&mut scratch.act, &scratch.gate, &scratch.up)?;
-    matvec_any(&mut scratch.ffn_out, &down_view, &scratch.act)
+    scratch.prequant.begin_batch(1, ffn_dim);
+    matvec_prequant_any(
+        &mut scratch.ffn_out,
+        &down_view,
+        &scratch.act,
+        &mut scratch.prequant,
+    )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "batched GQA attention sublayer takes layer geometry, chunk range, cache, scratch, and KV"
-)]
-pub(crate) fn run_batched_dense_attention_layer(
+fn project_batched_qkv_and_norm(
     arch: &str,
     spec: DenseAttnLayerSpec,
     layer: usize,
     m: usize,
-    chunk_start_pos: usize,
-    total_seq_len: usize,
     layer_cache: &QwenLayerCache,
     bs: &mut QwenBatchScratch,
-    layer_kv: &mut [f32],
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = spec.hidden_dim;
     let head_d_even = even_head_dim(spec.head_dim);
     let q_dim = spec.n_heads_q * head_d_even;
     let kv_dim = spec.n_heads_kv * head_d_even;
-
-    let hidden = &mut bs.hidden[..m * hidden_dim];
-    let norm = &mut bs.norm[..m * hidden_dim];
+    let norm = &bs.norm[..m * hidden_dim];
     let q = &mut bs.q[..m * q_dim];
     let k = &mut bs.k[..m * kv_dim];
     let v = &mut bs.v[..m * kv_dim];
-    let attn_out = &mut bs.attn_out[..m * q_dim];
-    let proj = &mut bs.proj[..m * hidden_dim];
-
-    norm_rows(
-        norm,
-        hidden,
-        &layer_cache.attn_norm,
-        hidden_dim,
-        spec.rms_eps,
-    )?;
 
     let q_view = resolve_checked_2d(
         weights,
@@ -1627,9 +1697,10 @@ pub(crate) fn run_batched_dense_attention_layer(
         kv_dim,
         arch,
     )?;
-    matmul_any(q, &q_view, norm, m)?;
-    matmul_any(k, &k_view, norm, m)?;
-    matmul_any(v, &v_view, norm, m)?;
+    bs.prequant.begin_batch(m, hidden_dim);
+    matmul_prequant_any(q, &q_view, norm, &mut bs.prequant, m)?;
+    matmul_prequant_any(k, &k_view, norm, &mut bs.prequant, m)?;
+    matmul_prequant_any(v, &v_view, norm, &mut bs.prequant, m)?;
 
     if spec.use_qkv_bias {
         add_cached_bias(q, layer_cache.q_bias.as_deref(), q_dim);
@@ -1640,6 +1711,44 @@ pub(crate) fn run_batched_dense_attention_layer(
         apply_per_head_rmsnorm_into(q, head_d_even, qn, spec.rms_eps, &mut bs.head_tmp)?;
         apply_per_head_rmsnorm_into(k, head_d_even, kn, spec.rms_eps, &mut bs.head_tmp)?;
     }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batched GQA attention sublayer takes layer geometry, chunk range, cache, scratch, and KV"
+)]
+pub(crate) fn run_batched_dense_attention_layer(
+    arch: &str,
+    spec: DenseAttnLayerSpec,
+    layer: usize,
+    m: usize,
+    chunk_start_pos: usize,
+    total_seq_len: usize,
+    layer_cache: &QwenLayerCache,
+    bs: &mut QwenBatchScratch,
+    layer_kv: &mut [f32],
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let hidden_dim = spec.hidden_dim;
+    let head_d_even = even_head_dim(spec.head_dim);
+    let q_dim = spec.n_heads_q * head_d_even;
+    let kv_dim = spec.n_heads_kv * head_d_even;
+
+    norm_rows(
+        &mut bs.norm[..m * hidden_dim],
+        &bs.hidden[..m * hidden_dim],
+        &layer_cache.attn_norm,
+        hidden_dim,
+        spec.rms_eps,
+    )?;
+    project_batched_qkv_and_norm(arch, spec, layer, m, layer_cache, bs, weights)?;
+
+    let q = &mut bs.q[..m * q_dim];
+    let k = &mut bs.k[..m * kv_dim];
+    let v = &mut bs.v[..m * kv_dim];
+    let attn_out = &mut bs.attn_out[..m * q_dim];
+    let proj = &mut bs.proj[..m * hidden_dim];
 
     let rope_seq = total_seq_len.max(chunk_start_pos + m);
     apply_rope_batch(
@@ -1680,8 +1789,9 @@ pub(crate) fn run_batched_dense_attention_layer(
         hidden_dim,
         arch,
     )?;
-    matmul_any(proj, &o_view, attn_out, m)?;
-    for (h, &r) in hidden.iter_mut().zip(proj.iter()) {
+    bs.prequant.begin_batch(m, q_dim);
+    matmul_prequant_any(proj, &o_view, attn_out, &mut bs.prequant, m)?;
+    for (h, &r) in bs.hidden[..m * hidden_dim].iter_mut().zip(proj.iter()) {
         *h += r;
     }
     Ok(())
@@ -1736,10 +1846,12 @@ pub(crate) fn run_batched_dense_swiglu_layer(
         hidden_dim,
         "qwen",
     )?;
-    matmul_any(gate, &gate_view, norm, m)?;
-    matmul_any(up, &up_view, norm, m)?;
+    bs.prequant.begin_batch(m, hidden_dim);
+    matmul_prequant_any(gate, &gate_view, norm, &mut bs.prequant, m)?;
+    matmul_prequant_any(up, &up_view, norm, &mut bs.prequant, m)?;
     swiglu(act, gate, up)?;
-    matmul_any(proj, &down_view, act, m)?;
+    bs.prequant.begin_batch(m, ffn_dim);
+    matmul_prequant_any(proj, &down_view, act, &mut bs.prequant, m)?;
     for (h, &r) in hidden.iter_mut().zip(proj.iter()) {
         *h += r;
     }
