@@ -1635,13 +1635,13 @@ fn run_qwen4exp_chunk(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let layer_stride = kv_cache.len() / recipe.num_layers.max(1);
-    for layer in 0..recipe.num_layers {
+    for (layer, layer_cache) in cache.layers.iter().enumerate().take(recipe.num_layers) {
         run_qwen4exp_layer(
             recipe,
             layer,
             start_pos,
             m,
-            &cache.layers[layer],
+            layer_cache,
             ple_emb,
             res_hc,
             bs,
