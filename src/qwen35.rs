@@ -15,13 +15,13 @@ use crate::common::{
     embed_token_into, ensure_quant_supported, even_head_dim, is_supported_quant,
     l2_norm_heads_inplace, matmul_prequant_any, norm_rows, project_lm_head_prequant,
     resolve_tensor, run_batched_dense_attention_layer, run_gqa_causal_batched, sigmoid_f32,
-    validate_prefill_bounds,
+    validate_prefill_bounds, with_qwen_batch_scratch,
 };
 use crate::kernels_compat::{
     PreQuantBuffers, gated_deltanet_step, rmsnorm, silu_scalar, softplus_scalar,
 };
 use crate::qwen3_moe::{
-    MoeLayerConfig, MoeOptions, MoeScratch, run_batched_moe_or_dense_ffn_cached,
+    MoeLayerConfig, MoeOptions, MoeScratch, run_batched_moe_or_dense_ffn_cached, with_moe_scratch,
 };
 
 /// Dense `Qwen3.5` (`qwen35`) recipe with 3:1 interleaved `Gated-DeltaNet` linear attention
@@ -183,6 +183,35 @@ fn choose_deltanet_geometry(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "single-head rectangular Gated-DeltaNet recurrence step"
+)]
+fn gated_deltanet_head_step(
+    s_h: &mut [f32],
+    out_h: &mut [f32],
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    decay: f32,
+    gate_beta: f32,
+    key_head_dim: usize,
+    val_head_dim: usize,
+) {
+    for row in 0..val_head_dim {
+        let s_row = &mut s_h[row * key_head_dim..(row + 1) * key_head_dim];
+        for entry in s_row.iter_mut() {
+            *entry *= decay;
+        }
+        let retrieved = crate::kernels_compat::dot_product_f32(s_row, k_h);
+        let delta = gate_beta * (v_h[row] - retrieved);
+        for (entry, &kv) in s_row.iter_mut().zip(k_h.iter()) {
+            *entry += delta * kv;
+        }
+        out_h[row] = crate::kernels_compat::dot_product_f32(s_row, q_h);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
     reason = "rectangular Gated-DeltaNet kernel supports head_k_dim != head_v_dim and GQA head grouping"
 )]
 fn gated_deltanet_step_rect(
@@ -200,33 +229,49 @@ fn gated_deltanet_step_rect(
 ) {
     let group_size = (val_head_count / key_head_count.max(1)).max(1);
     let head_state_len = val_head_dim * key_head_dim;
-    for vh in 0..val_head_count {
-        let kh = (vh / group_size).min(key_head_count - 1);
-        let decay = decay_gate[vh];
-        let gate_beta = beta[vh];
-        let q_h = &q[kh * key_head_dim..(kh + 1) * key_head_dim];
-        let k_h = &k[kh * key_head_dim..(kh + 1) * key_head_dim];
-        let v_h = &v[vh * val_head_dim..(vh + 1) * val_head_dim];
-        let out_h = &mut out[vh * val_head_dim..(vh + 1) * val_head_dim];
-        let s_h = &mut state[vh * head_state_len..(vh + 1) * head_state_len];
+    let kh_max = key_head_count.saturating_sub(1);
 
-        for row in 0..val_head_dim {
-            let s_row = &mut s_h[row * key_head_dim..(row + 1) * key_head_dim];
-            let mut retrieved = 0.0_f32;
-            for (entry, &kv) in s_row.iter_mut().zip(k_h.iter()) {
-                let decayed = *entry * decay;
-                *entry = decayed;
-                retrieved += decayed * kv;
-            }
-            let delta = gate_beta * (v_h[row] - retrieved);
-            let mut y = 0.0_f32;
-            for ((entry, &kv), &qv) in s_row.iter_mut().zip(k_h.iter()).zip(q_h.iter()) {
-                let updated = *entry + delta * kv;
-                *entry = updated;
-                y += updated * qv;
-            }
-            out_h[row] = y;
-        }
+    #[cfg(not(miri))]
+    if val_head_count >= 4
+        && head_state_len > 0
+        && val_head_dim > 0
+        && rayon::current_num_threads() > 1
+    {
+        use rayon::prelude::*;
+        state[..val_head_count * head_state_len]
+            .par_chunks_exact_mut(head_state_len)
+            .zip(out[..val_head_count * val_head_dim].par_chunks_exact_mut(val_head_dim))
+            .enumerate()
+            .for_each(|(vh, (s_h, out_h))| {
+                let kh = (vh / group_size).min(kh_max);
+                gated_deltanet_head_step(
+                    s_h,
+                    out_h,
+                    &q[kh * key_head_dim..(kh + 1) * key_head_dim],
+                    &k[kh * key_head_dim..(kh + 1) * key_head_dim],
+                    &v[vh * val_head_dim..(vh + 1) * val_head_dim],
+                    decay_gate[vh],
+                    beta[vh],
+                    key_head_dim,
+                    val_head_dim,
+                );
+            });
+        return;
+    }
+
+    for vh in 0..val_head_count {
+        let kh = (vh / group_size).min(kh_max);
+        gated_deltanet_head_step(
+            &mut state[vh * head_state_len..(vh + 1) * head_state_len],
+            &mut out[vh * val_head_dim..(vh + 1) * val_head_dim],
+            &q[kh * key_head_dim..(kh + 1) * key_head_dim],
+            &k[kh * key_head_dim..(kh + 1) * key_head_dim],
+            &v[vh * val_head_dim..(vh + 1) * val_head_dim],
+            decay_gate[vh],
+            beta[vh],
+            key_head_dim,
+            val_head_dim,
+        );
     }
 }
 
@@ -528,11 +573,11 @@ struct GgufDeltaNetInputs {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "GGUF DeltaNet projection resolves merged/split schema tensors using geometry and scratch"
+    reason = "GGUF DeltaNet projection resolves merged/split schema tensors using cached names and scratch"
 )]
 fn project_gguf_deltanet_inputs(
     arch: &str,
-    layer: usize,
+    dn: &CachedDeltaNetLayer,
     hidden_dim: usize,
     geom: &GgufDeltaNetGeom,
     m: usize,
@@ -547,11 +592,8 @@ fn project_gguf_deltanet_inputs(
     let mut has_ba_from_ssm_in = false;
 
     prequant.begin_batch(m, hidden_dim);
-    let ssm_in_name = format!("blk.{layer}.ssm_in.weight");
-    let qkvz_name = format!("blk.{layer}.attn_qkv_gate.weight");
-    let qkvz_alias = format!("blk.{layer}.attn_qkvz.weight");
-    if weights.contains_tensor(&ssm_in_name) {
-        let ssm_in = weights.tensor(&ssm_in_name)?;
+    if let Some(ssm_in_name) = &dn.ssm_in_name {
+        let ssm_in = weights.tensor(ssm_in_name)?;
         ensure_quant_supported(arch, &ssm_in)?;
         let out_dim = ssm_in.num_elements() / hidden_dim;
         let mut combined = vec![0.0_f32; m * out_dim];
@@ -571,8 +613,8 @@ fn project_gguf_deltanet_inputs(
             }
         }
         has_ba_from_ssm_in = has_ba;
-    } else if weights.contains_tensor(&qkvz_name) || weights.contains_tensor(&qkvz_alias) {
-        let qkvz = resolve_tensor(weights, &qkvz_name, &[&qkvz_alias])?;
+    } else if let Some(qkvz_name) = &dn.attn_qkvz_name {
+        let qkvz = weights.tensor(qkvz_name)?;
         ensure_quant_supported(arch, &qkvz)?;
         let row_w = geom.conv_dim + geom.value_dim;
         let mut combined = vec![0.0_f32; m * row_w];
@@ -583,18 +625,16 @@ fn project_gguf_deltanet_inputs(
             z[t * geom.value_dim..(t + 1) * geom.value_dim].copy_from_slice(&row[geom.conv_dim..]);
         }
     } else {
-        let w_qkv = resolve_tensor(weights, &format!("blk.{layer}.attn_qkv.weight"), &[])?;
-        let w_z = resolve_tensor(weights, &format!("blk.{layer}.attn_gate.weight"), &[])?;
+        let w_qkv = resolve_tensor(weights, &dn.attn_qkv_name, &[])?;
+        let w_z = resolve_tensor(weights, &dn.attn_gate_name, &[])?;
         ensure_quant_supported(arch, &w_qkv)?;
         ensure_quant_supported(arch, &w_z)?;
         matmul_prequant_any(&mut qkv, &w_qkv, norm_chunk, prequant, m)?;
         matmul_prequant_any(&mut z, &w_z, norm_chunk, prequant, m)?;
     }
 
-    let ba_name = format!("blk.{layer}.ssm_ba.weight");
-    let ba_alt = format!("blk.{layer}.ssm_beta_alpha.weight");
-    if weights.contains_tensor(&ba_name) || weights.contains_tensor(&ba_alt) {
-        let w_ba = resolve_tensor(weights, &ba_name, &[&ba_alt])?;
+    if let Some(ba_name) = &dn.ssm_ba_name {
+        let w_ba = weights.tensor(ba_name)?;
         ensure_quant_supported(arch, &w_ba)?;
         let mut ba = vec![0.0_f32; m * 2 * geom.n_v_heads];
         matmul_prequant_any(&mut ba, &w_ba, norm_chunk, prequant, m)?;
@@ -606,8 +646,8 @@ fn project_gguf_deltanet_inputs(
                 .copy_from_slice(&row[geom.n_v_heads..]);
         }
     } else if !has_ba_from_ssm_in {
-        let w_beta = resolve_tensor(weights, &format!("blk.{layer}.ssm_beta.weight"), &[])?;
-        let w_alpha = resolve_tensor(weights, &format!("blk.{layer}.ssm_alpha.weight"), &[])?;
+        let w_beta = resolve_tensor(weights, &dn.ssm_beta_name, &[])?;
+        let w_alpha = resolve_tensor(weights, &dn.ssm_alpha_name, &[])?;
         ensure_quant_supported(arch, &w_beta)?;
         ensure_quant_supported(arch, &w_alpha)?;
         matmul_prequant_any(&mut beta_raw, &w_beta, norm_chunk, prequant, m)?;
@@ -870,14 +910,14 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
 ) -> Result<(), K3Error> {
     let dn = deltanet
         .ok_or_else(|| bounds_err("deltanet_cache", 0, 0, 0, "missing cached DeltaNet tensors"))?;
-    let ssm_out = resolve_tensor(weights, &format!("blk.{layer}.ssm_out.weight"), &[])?;
+    let ssm_out = resolve_tensor(weights, &dn.ssm_out_name, &[])?;
     ensure_quant_supported(arch, &ssm_out)?;
     let geom = infer_gguf_deltanet_geom(spec, layer, dn, &ssm_out, weights)?;
     let hidden_dim = spec.hidden_dim;
 
     let projected = project_gguf_deltanet_inputs(
         arch,
-        layer,
+        dn,
         hidden_dim,
         &geom,
         m,
@@ -952,11 +992,14 @@ fn is_gguf_deltanet_layer(
     layer_cache: &QwenLayerCache,
     weights: &dyn ModelWeights,
 ) -> bool {
-    layer_cache
-        .deltanet
-        .as_ref()
-        .is_some_and(|dn| dn.ssm_conv1d.is_some())
-        || weights.contains_tensor(&format!("blk.{layer}.ssm_out.weight"))
+    if let Some(dn) = layer_cache.deltanet.as_ref() {
+        return dn.ssm_conv1d.is_some()
+            || dn.ssm_in_name.is_some()
+            || dn.attn_qkvz_name.is_some()
+            || weights.contains_tensor(&dn.ssm_out_name)
+            || weights.contains_tensor(&dn.attn_qkv_name);
+    }
+    weights.contains_tensor(&format!("blk.{layer}.ssm_out.weight"))
         || weights.contains_tensor(&format!("blk.{layer}.ssm_in.weight"))
         || weights.contains_tensor(&format!("blk.{layer}.attn_qkv_gate.weight"))
         || weights.contains_tensor(&format!("blk.{layer}.attn_qkv.weight"))
@@ -1411,11 +1454,7 @@ fn execute_qwen35_prefill(
     );
 
     let compute_logits = ctx.compute_logits();
-    let mut final_logits = if compute_logits {
-        vec![0.0_f32; ctx.logits().len()]
-    } else {
-        Vec::new()
-    };
+    let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
 
     let mut offset = 0usize;
     while offset < total_new {
@@ -1442,21 +1481,18 @@ fn execute_qwen35_prefill(
             &cache,
             &mut bs,
             &mut moe_scratch,
-            ctx.kv_cache_mut(),
+            kv_cache,
             weights,
         )?;
-        if offset + chunk_len == total_new && compute_logits {
+        if offset + chunk_len == total_new && compute_logits && !final_logits.is_empty() {
             let last_hidden = &bs.hidden[(chunk_len - 1) * hidden_dim..chunk_len * hidden_dim];
             let normed_last = &mut bs.norm[..hidden_dim];
             rmsnorm(normed_last, last_hidden, &cache.output_norm, base.rms_eps)?;
-            project_lm_head_prequant(weights, normed_last, &mut final_logits, &mut bs.prequant)?;
+            project_lm_head_prequant(weights, normed_last, final_logits, &mut bs.prequant)?;
         }
         offset += chunk_len;
     }
 
-    if compute_logits {
-        ctx.logits_mut().copy_from_slice(&final_logits);
-    }
     ctx.advance_position(total_new)?;
     Ok(())
 }
@@ -1480,41 +1516,41 @@ fn execute_qwen35_decode(
         qwen35_cache_spec(arch, base, moe.map(|m| m.num_experts)),
         weights,
     )?;
-    let mut bs = QwenBatchScratch::new(spec, 1);
-    let mut moe_scratch = moe.map_or_else(
-        || MoeScratch::new(base.hidden_dim, 0, 0),
-        |m| MoeScratch::new(base.hidden_dim, m.expert_ffn_dim, m.num_experts),
-    );
-    embed_token_into(tok, &mut bs.hidden[..base.hidden_dim], weights)?;
-    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-    run_qwen35_batched_chunk(
-        arch,
-        base,
-        spec,
-        moe,
-        pos,
-        1,
-        &cache,
-        &mut bs,
-        &mut moe_scratch,
-        ctx.kv_cache_mut(),
-        weights,
-    )?;
-    if !step_logits.is_empty() {
-        rmsnorm(
-            &mut bs.norm[..base.hidden_dim],
-            &bs.hidden[..base.hidden_dim],
-            &cache.output_norm,
-            base.rms_eps,
-        )?;
-        project_lm_head_prequant(
-            weights,
-            &bs.norm[..base.hidden_dim],
-            &mut step_logits,
-            &mut bs.prequant,
-        )?;
-    }
-    ctx.logits_mut().copy_from_slice(&step_logits);
+    let (e_dim, n_exp) = moe.map_or((0, 0), |m| (m.expert_ffn_dim, m.num_experts));
+    with_qwen_batch_scratch(spec, 1, |bs| {
+        with_moe_scratch(base.hidden_dim, e_dim, n_exp, |moe_scratch| {
+            embed_token_into(tok, &mut bs.hidden[..base.hidden_dim], weights)?;
+            let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+            run_qwen35_batched_chunk(
+                arch,
+                base,
+                spec,
+                moe,
+                pos,
+                1,
+                &cache,
+                bs,
+                moe_scratch,
+                kv_cache,
+                weights,
+            )?;
+            if !step_logits.is_empty() {
+                rmsnorm(
+                    &mut bs.norm[..base.hidden_dim],
+                    &bs.hidden[..base.hidden_dim],
+                    &cache.output_norm,
+                    base.rms_eps,
+                )?;
+                project_lm_head_prequant(
+                    weights,
+                    &bs.norm[..base.hidden_dim],
+                    step_logits,
+                    &mut bs.prequant,
+                )?;
+            }
+            Ok(())
+        })
+    })?;
     ctx.advance_position(1)?;
     Ok(())
 }

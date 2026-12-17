@@ -10,12 +10,12 @@ use crate::common::{
     embed_token_into, ensure_quant_supported, even_head_dim, is_supported_quant,
     matmul_prequant_any, norm_rows, project_lm_head_prequant, read_required_1d_f32,
     resolve_checked_2d, resolve_tensor, run_gqa_causal_batched, situ_activation,
-    validate_prefill_bounds,
+    validate_prefill_bounds, with_qwen_batch_scratch,
 };
 use crate::kernels_compat::{dot_product_f32, rmsnorm};
 use crate::qwen3_moe::{
     MoeActivation, MoeGatingFunc, MoeLayerConfig, MoeOptions, MoeScratch,
-    run_batched_moe_ffn_cached,
+    run_batched_moe_ffn_cached, with_moe_scratch,
 };
 
 /// `Flint` (`flint`) architecture recipe supporting sliding-window attention patterns,
@@ -643,11 +643,18 @@ fn run_flint_ffn_batch(
         recipe.rms_eps,
     )?;
 
-    let has_router = weights.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))
-        || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate.weight"));
+    let (has_router, has_dense) = if let Some(mc) = layer_cache.moe.as_ref() {
+        (mc.has_router, mc.has_dense_ffn)
+    } else {
+        (
+            weights.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))
+                || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate.weight")),
+            weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight")),
+        )
+    };
     let is_dense = recipe.num_experts == 0
         || (layer < recipe.leading_dense_block_count && !has_router)
-        || (!has_router && weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight")));
+        || (!has_router && has_dense);
 
     if is_dense {
         run_flint_dense_situ_ffn(recipe, layer, m, bs, weights)?;
@@ -678,6 +685,7 @@ fn run_flint_ffn_batch(
                     beta: recipe.situ_beta,
                     linear_beta: recipe.situ_linear_beta,
                 },
+                moe_cache: layer_cache.moe.as_ref(),
             },
             moe_scratch,
             weights,
@@ -783,11 +791,7 @@ impl ArchRecipe for FlintRecipe {
         let mut moe_scratch = MoeScratch::new(hidden_dim, self.expert_ffn_dim, self.num_experts);
 
         let compute_logits = ctx.compute_logits();
-        let mut final_logits = if compute_logits {
-            vec![0.0_f32; ctx.logits().len()]
-        } else {
-            Vec::new()
-        };
+        let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
 
         let mut offset = 0usize;
         while offset < total_new {
@@ -811,26 +815,18 @@ impl ArchRecipe for FlintRecipe {
                 &cache,
                 &mut bs,
                 &mut moe_scratch,
-                ctx.kv_cache_mut(),
+                kv_cache,
                 weights,
             )?;
-            if offset + chunk_len == total_new && compute_logits {
+            if offset + chunk_len == total_new && compute_logits && !final_logits.is_empty() {
                 let last_hidden = &bs.hidden[(chunk_len - 1) * hidden_dim..chunk_len * hidden_dim];
                 let normed_last = &mut bs.norm[..hidden_dim];
                 rmsnorm(normed_last, last_hidden, &cache.output_norm, self.rms_eps)?;
-                project_lm_head_prequant(
-                    weights,
-                    normed_last,
-                    &mut final_logits,
-                    &mut bs.prequant,
-                )?;
+                project_lm_head_prequant(weights, normed_last, final_logits, &mut bs.prequant)?;
             }
             offset += chunk_len;
         }
 
-        if compute_logits {
-            ctx.logits_mut().copy_from_slice(&final_logits);
-        }
         ctx.advance_position(total_new)?;
         Ok(())
     }
@@ -849,36 +845,33 @@ impl ArchRecipe for FlintRecipe {
             })?;
         let pos = ctx.position();
         let cache = get_or_build_model_cache(self.cache_spec(), weights)?;
-        let mut bs = QwenBatchScratch::new(self.attn_spec(), 1);
-        let mut moe_scratch =
-            MoeScratch::new(self.hidden_dim, self.expert_ffn_dim, self.num_experts);
-        embed_token_into(tok, &mut bs.hidden[..self.hidden_dim], weights)?;
-        let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-        run_flint_chunk(
-            self,
-            pos,
-            1,
-            &cache,
-            &mut bs,
-            &mut moe_scratch,
-            ctx.kv_cache_mut(),
-            weights,
-        )?;
-        if !step_logits.is_empty() {
-            rmsnorm(
-                &mut bs.norm[..self.hidden_dim],
-                &bs.hidden[..self.hidden_dim],
-                &cache.output_norm,
-                self.rms_eps,
-            )?;
-            project_lm_head_prequant(
-                weights,
-                &bs.norm[..self.hidden_dim],
-                &mut step_logits,
-                &mut bs.prequant,
-            )?;
-        }
-        ctx.logits_mut().copy_from_slice(&step_logits);
+        with_qwen_batch_scratch(self.attn_spec(), 1, |bs| {
+            with_moe_scratch(
+                self.hidden_dim,
+                self.expert_ffn_dim,
+                self.num_experts,
+                |moe_scratch| {
+                    embed_token_into(tok, &mut bs.hidden[..self.hidden_dim], weights)?;
+                    let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+                    run_flint_chunk(self, pos, 1, &cache, bs, moe_scratch, kv_cache, weights)?;
+                    if !step_logits.is_empty() {
+                        rmsnorm(
+                            &mut bs.norm[..self.hidden_dim],
+                            &bs.hidden[..self.hidden_dim],
+                            &cache.output_norm,
+                            self.rms_eps,
+                        )?;
+                        project_lm_head_prequant(
+                            weights,
+                            &bs.norm[..self.hidden_dim],
+                            step_logits,
+                            &mut bs.prequant,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
         ctx.advance_position(1)?;
         Ok(())
     }

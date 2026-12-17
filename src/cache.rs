@@ -78,21 +78,102 @@ pub(crate) struct CachedMlaLayer {
 }
 
 #[derive(Debug)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "fields mirror canonical GGUF ssm_* tensor names"
-)]
 pub(crate) struct CachedDeltaNetLayer {
     pub(crate) ssm_a: Arc<[f32]>,
     pub(crate) ssm_dt_bias: Option<Arc<[f32]>>,
     pub(crate) ssm_norm: Option<Arc<[f32]>>,
     pub(crate) ssm_conv1d: Option<Arc<[f32]>>,
     pub(crate) ssm_conv1d_shape: [usize; 2],
+    pub(crate) ssm_out_name: String,
+    pub(crate) ssm_in_name: Option<String>,
+    pub(crate) attn_qkvz_name: Option<String>,
+    pub(crate) attn_qkv_name: String,
+    pub(crate) attn_gate_name: String,
+    pub(crate) ssm_ba_name: Option<String>,
+    pub(crate) ssm_beta_name: String,
+    pub(crate) ssm_alpha_name: String,
+}
+
+impl CachedDeltaNetLayer {
+    pub(crate) fn from_parts(
+        layer: usize,
+        weights: &dyn ModelWeights,
+        ssm_a: Arc<[f32]>,
+        ssm_dt_bias: Option<Arc<[f32]>>,
+        ssm_norm: Option<Arc<[f32]>>,
+        ssm_conv1d: Option<Arc<[f32]>>,
+        ssm_conv1d_shape: [usize; 2],
+    ) -> Self {
+        let ssm_in = format!("blk.{layer}.ssm_in.weight");
+        let qkv_gate = format!("blk.{layer}.attn_qkv_gate.weight");
+        let qkvz = format!("blk.{layer}.attn_qkvz.weight");
+        let ba = format!("blk.{layer}.ssm_ba.weight");
+        let ba_alt = format!("blk.{layer}.ssm_beta_alpha.weight");
+        Self {
+            ssm_a,
+            ssm_dt_bias,
+            ssm_norm,
+            ssm_conv1d,
+            ssm_conv1d_shape,
+            ssm_out_name: format!("blk.{layer}.ssm_out.weight"),
+            ssm_in_name: weights.contains_tensor(&ssm_in).then_some(ssm_in),
+            attn_qkvz_name: if weights.contains_tensor(&qkv_gate) {
+                Some(qkv_gate)
+            } else if weights.contains_tensor(&qkvz) {
+                Some(qkvz)
+            } else {
+                None
+            },
+            attn_qkv_name: format!("blk.{layer}.attn_qkv.weight"),
+            attn_gate_name: format!("blk.{layer}.attn_gate.weight"),
+            ssm_ba_name: if weights.contains_tensor(&ba) {
+                Some(ba)
+            } else if weights.contains_tensor(&ba_alt) {
+                Some(ba_alt)
+            } else {
+                None
+            },
+            ssm_beta_name: format!("blk.{layer}.ssm_beta.weight"),
+            ssm_alpha_name: format!("blk.{layer}.ssm_alpha.weight"),
+        }
+    }
+}
+
+#[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent router, dense fallback, fused gate-up, and stacked-vs-indexed flags"
+)]
+pub(crate) struct CachedMoeLayer {
+    pub(crate) has_router: bool,
+    pub(crate) has_dense_ffn: bool,
+    pub(crate) router_name: String,
+    pub(crate) use_fused_gu: bool,
+    pub(crate) down_is_stacked: bool,
+    pub(crate) gu_is_stacked: bool,
+    pub(crate) fused_gu_stack: String,
+    pub(crate) gate_stack: String,
+    pub(crate) up_stack: String,
+    pub(crate) down_stack: String,
+    pub(crate) expert_down_names: Vec<String>,
+    pub(crate) expert_gate_up_names: Vec<String>,
+    pub(crate) expert_gate_names: Vec<String>,
+    pub(crate) expert_up_names: Vec<String>,
+    pub(crate) shexp_gate_name: String,
+    pub(crate) shexp_up_name: String,
+    pub(crate) shexp_down_name: String,
 }
 
 #[derive(Debug)]
 pub(crate) struct QwenLayerCache {
     pub(crate) is_mtp: bool,
+    pub(crate) q_proj_name: String,
+    pub(crate) k_proj_name: String,
+    pub(crate) v_proj_name: String,
+    pub(crate) o_proj_name: String,
+    pub(crate) ffn_gate_name: String,
+    pub(crate) ffn_up_name: String,
+    pub(crate) ffn_down_name: String,
     pub(crate) attn_norm: Arc<[f32]>,
     pub(crate) ffn_norm: Arc<[f32]>,
     pub(crate) attn_post_norm: Option<Arc<[f32]>>,
@@ -107,6 +188,7 @@ pub(crate) struct QwenLayerCache {
     pub(crate) shexp_gate: Option<Arc<[f32]>>,
     pub(crate) mla: Option<CachedMlaLayer>,
     pub(crate) deltanet: Option<CachedDeltaNetLayer>,
+    pub(crate) moe: Option<CachedMoeLayer>,
 }
 
 #[derive(Debug)]
@@ -350,13 +432,15 @@ fn load_layer_deltanet(
         (None, [0, 0])
     };
 
-    Ok(Some(CachedDeltaNetLayer {
-        ssm_a: Arc::from(ssm_a_vec),
+    Ok(Some(CachedDeltaNetLayer::from_parts(
+        layer,
+        weights,
+        Arc::from(ssm_a_vec),
         ssm_dt_bias,
         ssm_norm,
         ssm_conv1d,
         ssm_conv1d_shape,
-    }))
+    )))
 }
 
 type CachedQkvBiases = (Option<Arc<[f32]>>, Option<Arc<[f32]>>, Option<Arc<[f32]>>);
@@ -463,6 +547,13 @@ fn read_optional_1d(
 fn empty_mtp_layer_cache() -> QwenLayerCache {
     QwenLayerCache {
         is_mtp: true,
+        q_proj_name: String::new(),
+        k_proj_name: String::new(),
+        v_proj_name: String::new(),
+        o_proj_name: String::new(),
+        ffn_gate_name: String::new(),
+        ffn_up_name: String::new(),
+        ffn_down_name: String::new(),
         attn_norm: Arc::from([]),
         ffn_norm: Arc::from([]),
         attn_post_norm: None,
@@ -477,6 +568,7 @@ fn empty_mtp_layer_cache() -> QwenLayerCache {
         shexp_gate: None,
         mla: None,
         deltanet: None,
+        moe: None,
     }
 }
 
@@ -529,6 +621,202 @@ fn load_layer_norms(
     Ok((attn_norm, ffn_norm, attn_post_norm, ffn_post_norm))
 }
 
+fn resolve_present_name(weights: &dyn ModelWeights, primary: &str, alias: &str) -> String {
+    if weights.contains_tensor(primary) {
+        primary.to_owned()
+    } else if weights.contains_tensor(alias) {
+        alias.to_owned()
+    } else {
+        primary.to_owned()
+    }
+}
+
+struct LayerProjNames {
+    q: String,
+    k: String,
+    v: String,
+    o: String,
+    gate: String,
+    up: String,
+    down: String,
+}
+
+fn resolve_layer_proj_names(layer: usize, weights: &dyn ModelWeights) -> LayerProjNames {
+    LayerProjNames {
+        q: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.attn_q.weight"),
+            &format!("model.layers.{layer}.self_attn.q_proj.weight"),
+        ),
+        k: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.attn_k.weight"),
+            &format!("model.layers.{layer}.self_attn.k_proj.weight"),
+        ),
+        v: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.attn_v.weight"),
+            &format!("model.layers.{layer}.self_attn.v_proj.weight"),
+        ),
+        o: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.attn_output.weight"),
+            &format!("model.layers.{layer}.self_attn.o_proj.weight"),
+        ),
+        gate: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_gate.weight"),
+            &format!("model.layers.{layer}.mlp.gate_proj.weight"),
+        ),
+        up: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_up.weight"),
+            &format!("model.layers.{layer}.mlp.up_proj.weight"),
+        ),
+        down: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_down.weight"),
+            &format!("model.layers.{layer}.mlp.down_proj.weight"),
+        ),
+    }
+}
+
+type ExpertNameVecs = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
+fn build_expert_name_vecs(
+    layer: usize,
+    num_experts: usize,
+    use_fused_gu: bool,
+    down_is_stacked: bool,
+    gu_is_stacked: bool,
+    weights: &dyn ModelWeights,
+) -> ExpertNameVecs {
+    let expert_down_names = if down_is_stacked {
+        Vec::new()
+    } else {
+        (0..num_experts)
+            .map(|e| {
+                resolve_present_name(
+                    weights,
+                    &format!("blk.{layer}.ffn_down_exps.{e}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{e}.down_proj.weight"),
+                )
+            })
+            .collect()
+    };
+    let (expert_gate_up_names, expert_gate_names, expert_up_names) = if gu_is_stacked {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else if use_fused_gu {
+        let gu = (0..num_experts)
+            .map(|e| {
+                resolve_present_name(
+                    weights,
+                    &format!("blk.{layer}.ffn_gate_up_exps.{e}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{e}.gate_up_proj.weight"),
+                )
+            })
+            .collect();
+        (gu, Vec::new(), Vec::new())
+    } else {
+        let g = (0..num_experts)
+            .map(|e| {
+                resolve_present_name(
+                    weights,
+                    &format!("blk.{layer}.ffn_gate_exps.{e}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{e}.gate_proj.weight"),
+                )
+            })
+            .collect();
+        let u = (0..num_experts)
+            .map(|e| {
+                resolve_present_name(
+                    weights,
+                    &format!("blk.{layer}.ffn_up_exps.{e}.weight"),
+                    &format!("model.layers.{layer}.mlp.experts.{e}.up_proj.weight"),
+                )
+            })
+            .collect();
+        (Vec::new(), g, u)
+    };
+    (
+        expert_down_names,
+        expert_gate_up_names,
+        expert_gate_names,
+        expert_up_names,
+    )
+}
+
+pub(crate) fn build_cached_moe_layer(
+    layer: usize,
+    num_experts: usize,
+    weights: &dyn ModelWeights,
+) -> CachedMoeLayer {
+    let blk_router = format!("blk.{layer}.ffn_gate_inp.weight");
+    let hf_router = format!("model.layers.{layer}.mlp.gate.weight");
+    let has_router = weights.contains_tensor(&blk_router) || weights.contains_tensor(&hf_router);
+    let router_name = resolve_present_name(weights, &blk_router, &hf_router);
+    let has_dense_ffn = weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight"))
+        || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate_proj.weight"));
+
+    let fused_gu_stack = format!("blk.{layer}.ffn_gate_up_exps.weight");
+    let gate_stack = format!("blk.{layer}.ffn_gate_exps.weight");
+    let up_stack = format!("blk.{layer}.ffn_up_exps.weight");
+    let down_stack = format!("blk.{layer}.ffn_down_exps.weight");
+    let use_fused_gu = weights.contains_tensor(&fused_gu_stack)
+        || (num_experts > 0
+            && (weights.contains_tensor(&format!("blk.{layer}.ffn_gate_up_exps.0.weight"))
+                || weights.contains_tensor(&format!(
+                    "model.layers.{layer}.mlp.experts.0.gate_up_proj.weight"
+                ))));
+    let down_is_stacked = weights.contains_tensor(&down_stack);
+    let gu_is_stacked = if use_fused_gu {
+        weights.contains_tensor(&fused_gu_stack)
+    } else {
+        weights.contains_tensor(&gate_stack) && weights.contains_tensor(&up_stack)
+    };
+    let (expert_down_names, expert_gate_up_names, expert_gate_names, expert_up_names) =
+        build_expert_name_vecs(
+            layer,
+            num_experts,
+            use_fused_gu,
+            down_is_stacked,
+            gu_is_stacked,
+            weights,
+        );
+
+    CachedMoeLayer {
+        has_router,
+        has_dense_ffn,
+        router_name,
+        use_fused_gu,
+        down_is_stacked,
+        gu_is_stacked,
+        fused_gu_stack,
+        gate_stack,
+        up_stack,
+        down_stack,
+        expert_down_names,
+        expert_gate_up_names,
+        expert_gate_names,
+        expert_up_names,
+        shexp_gate_name: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_gate_shexp.weight"),
+            &format!("model.layers.{layer}.mlp.shared_expert.gate_proj.weight"),
+        ),
+        shexp_up_name: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_up_shexp.weight"),
+            &format!("model.layers.{layer}.mlp.shared_expert.up_proj.weight"),
+        ),
+        shexp_down_name: resolve_present_name(
+            weights,
+            &format!("blk.{layer}.ffn_down_shexp.weight"),
+            &format!("model.layers.{layer}.mlp.shared_expert.down_proj.weight"),
+        ),
+    }
+}
+
 fn build_layer_cache(
     spec: QwenCacheSpec,
     layer: usize,
@@ -539,12 +827,9 @@ fn build_layer_cache(
     let attn_norm_name = format!("blk.{layer}.attn_norm.weight");
     let hf_attn_norm_name = format!("model.layers.{layer}.input_layernorm.weight");
     let hyper_attn_norm_name = format!("blk.{layer}.hc_attn_norm.weight");
-    let has_attn_norm = weights.contains_tensor(&attn_norm_name)
-        || weights.contains_tensor(&hf_attn_norm_name)
-        || weights.contains_tensor(&hyper_attn_norm_name);
-    let is_mtp_layer = (weights.contains_tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
-        || weights.contains_tensor(&format!("blk.{layer}.nextn.enorm.weight")))
-        && !has_attn_norm;
+    let is_mtp_layer = matches!(spec.arch, "qwen35" | "qwen35moe")
+        && (weights.contains_tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
+            || weights.contains_tensor(&format!("blk.{layer}.nextn.enorm.weight")));
 
     if is_mtp_layer {
         return Ok(empty_mtp_layer_cache());
@@ -595,9 +880,21 @@ fn build_layer_cache(
         None
     };
     let deltanet = load_layer_deltanet(arch, layer, weights)?;
+    let moe = spec
+        .num_experts
+        .map(|n_exp| build_cached_moe_layer(layer, n_exp, weights));
+
+    let names = resolve_layer_proj_names(layer, weights);
 
     Ok(QwenLayerCache {
         is_mtp: false,
+        q_proj_name: names.q,
+        k_proj_name: names.k,
+        v_proj_name: names.v,
+        o_proj_name: names.o,
+        ffn_gate_name: names.gate,
+        ffn_up_name: names.up,
+        ffn_down_name: names.down,
         attn_norm,
         ffn_norm,
         attn_post_norm,
@@ -612,6 +909,7 @@ fn build_layer_cache(
         shexp_gate,
         mla,
         deltanet,
+        moe,
     })
 }
 

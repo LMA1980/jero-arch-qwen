@@ -5,7 +5,9 @@ use jero_core::{
     ArchRecipe, ExecutionContext, K3Error, ModelMetadata, ModelWeights, QuantType, TensorView,
 };
 
-use crate::cache::{QwenCacheSpec, QwenLayerCache, QwenModelCache, get_or_build_model_cache};
+use crate::cache::{
+    CachedMoeLayer, QwenCacheSpec, QwenLayerCache, QwenModelCache, get_or_build_model_cache,
+};
 use crate::common::{
     DenseAttnLayerSpec, PREFILL_CHUNK_TOKENS, PrefillInput, QwenBatchScratch, QwenDecodeScratch,
     bounds_err, embed_prefill_chunk, embed_token_into, ensure_quant_supported, is_supported_quant,
@@ -13,6 +15,7 @@ use crate::common::{
     resolve_tensor, run_batched_dense_attention_layer, run_batched_dense_swiglu_layer,
     run_dense_attention_sublayer_cached, select_top_k_experts, sigmoid_f32, situ_activation,
     validate_model_quant_and_adr023, validate_model_weights_adr023, validate_prefill_bounds,
+    with_qwen_decode_scratch,
 };
 use crate::kernels_compat::{PreQuantBuffers, rmsnorm, swiglu};
 use crate::qwen2::Qwen3Recipe;
@@ -111,6 +114,7 @@ pub(crate) struct MoeScratch {
     expert_out: Vec<f32>,
     fused_gate_up: Vec<f32>,
     prequant: PreQuantBuffers,
+    act_prequant: PreQuantBuffers,
 }
 
 impl MoeScratch {
@@ -123,8 +127,47 @@ impl MoeScratch {
             expert_out: vec![0.0_f32; hidden_dim],
             fused_gate_up: Vec::new(),
             prequant: PreQuantBuffers::with_capacity(hidden_dim),
+            act_prequant: PreQuantBuffers::with_capacity(expert_ffn_dim),
         }
     }
+
+    pub(crate) fn ensure_dims(
+        &mut self,
+        hidden_dim: usize,
+        expert_ffn_dim: usize,
+        num_experts: usize,
+    ) {
+        self.router_logits.resize(num_experts, 0.0_f32);
+        self.gate.resize(expert_ffn_dim, 0.0_f32);
+        self.up.resize(expert_ffn_dim, 0.0_f32);
+        self.act.resize(expert_ffn_dim, 0.0_f32);
+        self.expert_out.resize(hidden_dim, 0.0_f32);
+    }
+}
+
+std::thread_local! {
+    static MOE_SCRATCH: std::cell::RefCell<Option<MoeScratch>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_moe_scratch<T>(
+    hidden_dim: usize,
+    expert_ffn_dim: usize,
+    num_experts: usize,
+    f: impl FnOnce(&mut MoeScratch) -> Result<T, K3Error>,
+) -> Result<T, K3Error> {
+    let mut scratch = MOE_SCRATCH
+        .with(|cell| cell.borrow_mut().take())
+        .unwrap_or_else(|| MoeScratch::new(hidden_dim, expert_ffn_dim, num_experts));
+    scratch.ensure_dims(hidden_dim, expert_ffn_dim, num_experts);
+    let res = f(&mut scratch);
+    MOE_SCRATCH.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(scratch);
+        }
+    });
+    res
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +190,7 @@ pub(crate) struct MoeOptions<'a> {
     pub(crate) expert_weights_scale: f32,
     pub(crate) expert_weights_norm: bool,
     pub(crate) activation: MoeActivation,
+    pub(crate) moe_cache: Option<&'a CachedMoeLayer>,
 }
 
 impl Default for MoeOptions<'static> {
@@ -158,6 +202,7 @@ impl Default for MoeOptions<'static> {
             expert_weights_scale: 1.0,
             expert_weights_norm: true,
             activation: MoeActivation::SwiGlu,
+            moe_cache: None,
         }
     }
 }
@@ -236,7 +281,7 @@ fn execute_qwen3_moe_token(run: MoeTokenRun<'_, '_>) -> Result<(), K3Error> {
             &layer_cache.ffn_norm,
             attn.rms_eps,
         )?;
-        dispatch_qwen3_moe_ffn_cached(
+        dispatch_moe_ffn_with_options(
             &mut scratch.ffn_out,
             &scratch.norm_hidden,
             layer,
@@ -244,7 +289,11 @@ fn execute_qwen3_moe_token(run: MoeTokenRun<'_, '_>) -> Result<(), K3Error> {
             recipe.num_experts_per_tok,
             recipe.expert_ffn_dim,
             false,
-            layer_cache.exp_probs_bias.as_deref(),
+            MoeOptions {
+                exp_probs_bias: layer_cache.exp_probs_bias.as_deref(),
+                moe_cache: layer_cache.moe.as_ref(),
+                ..MoeOptions::default()
+            },
             moe_scratch,
             weights,
         )?;
@@ -406,18 +455,14 @@ fn execute_qwen3_moe_prefill(
     )?;
 
     let compute_logits = ctx.compute_logits();
-    let mut final_logits = if compute_logits {
-        vec![0.0_f32; ctx.logits().len()]
-    } else {
-        Vec::new()
-    };
-
     let mut moe_scratch = MoeScratch::new(hidden_dim, recipe.expert_ffn_dim, recipe.num_experts);
     let input = PrefillInput {
         soft_embeds: soft_owned.as_deref(),
         num_soft,
         prompt: &prompt,
     };
+    let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+    let final_logits = compute_logits.then_some(logits_buf);
     if total_new == 1 {
         let mut scratch = QwenDecodeScratch::new(attn);
         embed_prefill_chunk(&mut scratch.hidden, input, 0, 1, hidden_dim, weights)?;
@@ -428,8 +473,8 @@ fn execute_qwen3_moe_prefill(
             cache: &cache,
             scratch: &mut scratch,
             moe_scratch: &mut moe_scratch,
-            kv_cache: ctx.kv_cache_mut(),
-            logits_out: compute_logits.then_some(&mut final_logits[..]),
+            kv_cache,
+            logits_out: final_logits,
             weights,
         })?;
     } else {
@@ -441,17 +486,14 @@ fn execute_qwen3_moe_prefill(
                 total_new,
                 cache: &cache,
                 moe_scratch: &mut moe_scratch,
-                kv_cache: ctx.kv_cache_mut(),
+                kv_cache,
                 weights,
             },
             input,
-            compute_logits.then_some(&mut final_logits[..]),
+            final_logits,
         )?;
     }
 
-    if compute_logits {
-        ctx.logits_mut().copy_from_slice(&final_logits);
-    }
     ctx.advance_position(total_new)?;
     Ok(())
 }
@@ -490,24 +532,53 @@ fn execute_qwen3_moe_decode(
         weights,
     )?;
 
-    let mut scratch = QwenDecodeScratch::new(attn);
-    let mut moe_scratch = MoeScratch::new(hidden_dim, recipe.expert_ffn_dim, recipe.num_experts);
-    embed_token_into(tok, &mut scratch.hidden, weights)?;
-    let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-    execute_qwen3_moe_token(MoeTokenRun {
-        recipe,
-        pos,
-        seq_len: pos + 1,
-        cache: &cache,
-        scratch: &mut scratch,
-        moe_scratch: &mut moe_scratch,
-        kv_cache: ctx.kv_cache_mut(),
-        logits_out: Some(&mut step_logits[..]),
-        weights,
+    with_qwen_decode_scratch(attn, |scratch| {
+        with_moe_scratch(
+            hidden_dim,
+            recipe.expert_ffn_dim,
+            recipe.num_experts,
+            |moe_scratch| {
+                embed_token_into(tok, &mut scratch.hidden, weights)?;
+                let (logits_buf, kv_cache, _) = ctx.buffers_and_scratch_mut();
+                execute_qwen3_moe_token(MoeTokenRun {
+                    recipe,
+                    pos,
+                    seq_len: pos + 1,
+                    cache: &cache,
+                    scratch,
+                    moe_scratch,
+                    kv_cache,
+                    logits_out: Some(logits_buf),
+                    weights,
+                })
+            },
+        )
     })?;
-    ctx.logits_mut().copy_from_slice(&step_logits);
     ctx.advance_position(1)?;
     Ok(())
+}
+
+fn slice_stacked_expert<'a>(
+    weights: &'a dyn ModelWeights,
+    stacked_name: &str,
+    expert_idx: usize,
+    num_experts: usize,
+) -> Result<TensorView<'a>, K3Error> {
+    let stacked = weights.tensor(stacked_name)?;
+    if stacked.shape().len() != 3 {
+        return Err(bounds_err(
+            stacked.name(),
+            stacked.offset(),
+            stacked.byte_len(),
+            stacked.as_bytes().len(),
+            format!(
+                "stacked expert tensor '{}' must be 3D, got {:?}",
+                stacked.name(),
+                stacked.shape()
+            ),
+        ));
+    }
+    stacked.slice_expert(expert_idx, num_experts)
 }
 
 fn resolve_required_expert<'a>(
@@ -519,23 +590,155 @@ fn resolve_required_expert<'a>(
     num_experts: usize,
 ) -> Result<TensorView<'a>, K3Error> {
     if weights.contains_tensor(stacked_name) {
-        let stacked = weights.tensor(stacked_name)?;
-        if stacked.shape().len() != 3 {
-            return Err(bounds_err(
-                stacked.name(),
-                stacked.offset(),
-                stacked.byte_len(),
-                stacked.as_bytes().len(),
-                format!(
-                    "stacked expert tensor '{}' must be 3D, got {:?}",
-                    stacked.name(),
-                    stacked.shape()
-                ),
-            ));
-        }
-        return stacked.slice_expert(expert_idx, num_experts);
+        return slice_stacked_expert(weights, stacked_name, expert_idx, num_experts);
     }
     resolve_tensor(weights, indexed_name, &[hf_indexed_name])
+}
+
+fn resolve_moe_router<'a>(
+    weights: &'a dyn ModelWeights,
+    layer: usize,
+    moe_cache: Option<&CachedMoeLayer>,
+) -> Result<TensorView<'a>, K3Error> {
+    if let Some(mc) = moe_cache {
+        return resolve_tensor(weights, &mc.router_name, &[]);
+    }
+    resolve_tensor(
+        weights,
+        &format!("blk.{layer}.ffn_gate_inp.weight"),
+        &[&format!("model.layers.{layer}.mlp.gate.weight")],
+    )
+}
+
+fn resolve_moe_shared_experts<'a>(
+    weights: &'a dyn ModelWeights,
+    layer: usize,
+    moe_cache: Option<&CachedMoeLayer>,
+) -> Result<[TensorView<'a>; 3], K3Error> {
+    if let Some(mc) = moe_cache {
+        return Ok([
+            resolve_tensor(weights, &mc.shexp_gate_name, &[])?,
+            resolve_tensor(weights, &mc.shexp_up_name, &[])?,
+            resolve_tensor(weights, &mc.shexp_down_name, &[])?,
+        ]);
+    }
+    Ok([
+        resolve_tensor(
+            weights,
+            &format!("blk.{layer}.ffn_gate_shexp.weight"),
+            &[&format!(
+                "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
+            )],
+        )?,
+        resolve_tensor(
+            weights,
+            &format!("blk.{layer}.ffn_up_shexp.weight"),
+            &[&format!(
+                "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
+            )],
+        )?,
+        resolve_tensor(
+            weights,
+            &format!("blk.{layer}.ffn_down_shexp.weight"),
+            &[&format!(
+                "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
+            )],
+        )?,
+    ])
+}
+
+fn resolve_down_expert<'a>(
+    weights: &'a dyn ModelWeights,
+    layer: usize,
+    expert_idx: usize,
+    num_experts: usize,
+    moe_cache: Option<&CachedMoeLayer>,
+) -> Result<TensorView<'a>, K3Error> {
+    if let Some(mc) = moe_cache {
+        if mc.down_is_stacked {
+            return slice_stacked_expert(weights, &mc.down_stack, expert_idx, num_experts);
+        }
+        if let Some(name) = mc.expert_down_names.get(expert_idx) {
+            return resolve_tensor(weights, name, &[]);
+        }
+    }
+    resolve_required_expert(
+        weights,
+        &format!("blk.{layer}.ffn_down_exps.weight"),
+        &format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight"),
+        &format!("model.layers.{layer}.mlp.experts.{expert_idx}.down_proj.weight"),
+        expert_idx,
+        num_experts,
+    )
+}
+
+fn resolve_gate_up_expert<'a>(
+    weights: &'a dyn ModelWeights,
+    layer: usize,
+    expert_idx: usize,
+    num_experts: usize,
+    moe_cache: Option<&CachedMoeLayer>,
+) -> Result<TensorView<'a>, K3Error> {
+    if let Some(mc) = moe_cache {
+        if mc.gu_is_stacked {
+            return slice_stacked_expert(weights, &mc.fused_gu_stack, expert_idx, num_experts);
+        }
+        if let Some(name) = mc.expert_gate_up_names.get(expert_idx) {
+            return resolve_tensor(weights, name, &[]);
+        }
+    }
+    resolve_required_expert(
+        weights,
+        &format!("blk.{layer}.ffn_gate_up_exps.weight"),
+        &format!("blk.{layer}.ffn_gate_up_exps.{expert_idx}.weight"),
+        &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_up_proj.weight"),
+        expert_idx,
+        num_experts,
+    )
+}
+
+fn resolve_gate_and_up_experts<'a>(
+    weights: &'a dyn ModelWeights,
+    layer: usize,
+    expert_idx: usize,
+    num_experts: usize,
+    moe_cache: Option<&CachedMoeLayer>,
+) -> Result<(TensorView<'a>, TensorView<'a>), K3Error> {
+    if let Some(mc) = moe_cache {
+        if mc.gu_is_stacked {
+            return Ok((
+                slice_stacked_expert(weights, &mc.gate_stack, expert_idx, num_experts)?,
+                slice_stacked_expert(weights, &mc.up_stack, expert_idx, num_experts)?,
+            ));
+        }
+        if let (Some(g_name), Some(u_name)) = (
+            mc.expert_gate_names.get(expert_idx),
+            mc.expert_up_names.get(expert_idx),
+        ) {
+            return Ok((
+                resolve_tensor(weights, g_name, &[])?,
+                resolve_tensor(weights, u_name, &[])?,
+            ));
+        }
+    }
+    Ok((
+        resolve_required_expert(
+            weights,
+            &format!("blk.{layer}.ffn_gate_exps.weight"),
+            &format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight"),
+            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_proj.weight"),
+            expert_idx,
+            num_experts,
+        )?,
+        resolve_required_expert(
+            weights,
+            &format!("blk.{layer}.ffn_up_exps.weight"),
+            &format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight"),
+            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.up_proj.weight"),
+            expert_idx,
+            num_experts,
+        )?,
+    ))
 }
 
 fn apply_moe_activation(
@@ -622,7 +825,13 @@ fn run_single_swiglu_expert_into(
         &mut scratch.prequant,
     )?;
     apply_moe_activation(activation, &mut scratch.act, &scratch.gate, &scratch.up)?;
-    crate::common::matvec_any(&mut scratch.expert_out, expert_down, &scratch.act)
+    scratch.act_prequant.begin_batch(1, expert_ffn_dim);
+    matvec_prequant_any(
+        &mut scratch.expert_out,
+        expert_down,
+        &scratch.act,
+        &mut scratch.act_prequant,
+    )
 }
 
 fn run_single_fused_expert_into(
@@ -667,7 +876,13 @@ fn run_single_fused_expert_into(
     )?;
     let (gate_half, up_half) = scratch.fused_gate_up.split_at(expert_ffn_dim);
     apply_moe_activation(activation, &mut scratch.act, gate_half, up_half)?;
-    crate::common::matvec_any(&mut scratch.expert_out, expert_down, &scratch.act)
+    scratch.act_prequant.begin_batch(1, expert_ffn_dim);
+    matvec_prequant_any(
+        &mut scratch.expert_out,
+        expert_down,
+        &scratch.act,
+        &mut scratch.act_prequant,
+    )
 }
 
 fn normalize_and_scale_selected(out: &mut [(usize, f32)], normalize: bool, scale: f32) {
@@ -802,44 +1017,27 @@ fn shexp_gate_scale(gate_weight: Option<&[f32]>, norm_ffn_in: &[f32]) -> f32 {
     sigmoid_f32(dot)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared expert helper accepts explicit activation and optional sigmoid gate"
-)]
 fn add_required_shared_expert_cached(
     out: &mut [f32],
     norm_ffn_in: &[f32],
     layer: usize,
     expert_ffn_dim: usize,
-    shexp_gate: Option<&[f32]>,
-    activation: MoeActivation,
+    options: MoeOptions<'_>,
     scratch: &mut MoeScratch,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    let sg = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_gate_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
-        )],
-    )?;
-    let su = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_up_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
-        )],
-    )?;
-    let sd = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_down_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
-        )],
-    )?;
+    let [sg, su, sd] = resolve_moe_shared_experts(weights, layer, options.moe_cache)?;
     let shexp_dim = infer_shexp_ffn_dim(&sg, norm_ffn_in.len(), expert_ffn_dim);
-    run_single_swiglu_expert_into(&sg, &su, &sd, norm_ffn_in, shexp_dim, activation, scratch)?;
-    let scale = shexp_gate_scale(shexp_gate, norm_ffn_in);
+    run_single_swiglu_expert_into(
+        &sg,
+        &su,
+        &sd,
+        norm_ffn_in,
+        shexp_dim,
+        options.activation,
+        scratch,
+    )?;
+    let scale = shexp_gate_scale(options.shexp_gate, norm_ffn_in);
     for (dst, &src) in out.iter_mut().zip(scratch.expert_out.iter()) {
         *dst += scale * src;
     }
@@ -944,59 +1142,37 @@ fn accumulate_selected_experts(
     layer: usize,
     num_experts: usize,
     expert_ffn_dim: usize,
-    activation: MoeActivation,
+    options: MoeOptions<'_>,
     selected: &[(usize, f32)],
     scratch: &mut MoeScratch,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    let fused_gu_stack = format!("blk.{layer}.ffn_gate_up_exps.weight");
-    let gate_stack = format!("blk.{layer}.ffn_gate_exps.weight");
-    let up_stack = format!("blk.{layer}.ffn_up_exps.weight");
-    let down_stack = format!("blk.{layer}.ffn_down_exps.weight");
-    let use_fused_gu = weights.contains_tensor(&fused_gu_stack);
+    let use_fused_gu = options.moe_cache.map_or_else(
+        || weights.contains_tensor(&format!("blk.{layer}.ffn_gate_up_exps.weight")),
+        |mc| mc.use_fused_gu,
+    );
 
     for &(expert_idx, gate_weight) in selected {
-        let d_view = resolve_required_expert(
-            weights,
-            &down_stack,
-            &format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight"),
-            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.down_proj.weight"),
-            expert_idx,
-            num_experts,
-        )?;
+        let d_view =
+            resolve_down_expert(weights, layer, expert_idx, num_experts, options.moe_cache)?;
         if use_fused_gu {
-            let gu_view = resolve_required_expert(
-                weights,
-                &fused_gu_stack,
-                &format!("blk.{layer}.ffn_gate_up_exps.{expert_idx}.weight"),
-                &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_up_proj.weight"),
-                expert_idx,
-                num_experts,
-            )?;
+            let gu_view =
+                resolve_gate_up_expert(weights, layer, expert_idx, num_experts, options.moe_cache)?;
             run_single_fused_expert_into(
                 &gu_view,
                 &d_view,
                 norm_ffn_in,
                 expert_ffn_dim,
-                activation,
+                options.activation,
                 scratch,
             )?;
         } else {
-            let g_view = resolve_required_expert(
+            let (g_view, u_view) = resolve_gate_and_up_experts(
                 weights,
-                &gate_stack,
-                &format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight"),
-                &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_proj.weight"),
+                layer,
                 expert_idx,
                 num_experts,
-            )?;
-            let u_view = resolve_required_expert(
-                weights,
-                &up_stack,
-                &format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight"),
-                &format!("model.layers.{layer}.mlp.experts.{expert_idx}.up_proj.weight"),
-                expert_idx,
-                num_experts,
+                options.moe_cache,
             )?;
             run_single_swiglu_expert_into(
                 &g_view,
@@ -1004,7 +1180,7 @@ fn accumulate_selected_experts(
                 &d_view,
                 norm_ffn_in,
                 expert_ffn_dim,
-                activation,
+                options.activation,
                 scratch,
             )?;
         }
@@ -1055,11 +1231,7 @@ pub(crate) fn dispatch_moe_ffn_with_options(
 
     out.fill(0.0);
 
-    let router_view = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_gate_inp.weight"),
-        &[&format!("model.layers.{layer}.mlp.gate.weight")],
-    )?;
+    let router_view = resolve_moe_router(weights, layer, options.moe_cache)?;
     ensure_quant_supported("qwen3moe", &router_view)?;
     if scratch.router_logits.len() != num_experts {
         scratch.router_logits.resize(num_experts, 0.0_f32);
@@ -1073,8 +1245,7 @@ pub(crate) fn dispatch_moe_ffn_with_options(
             norm_ffn_in,
             layer,
             expert_ffn_dim,
-            options.shexp_gate,
-            options.activation,
+            options,
             scratch,
             weights,
         )?;
@@ -1094,7 +1265,7 @@ pub(crate) fn dispatch_moe_ffn_with_options(
         layer,
         num_experts,
         expert_ffn_dim,
-        options.activation,
+        options,
         &selected,
         scratch,
         weights,
@@ -1126,27 +1297,7 @@ fn add_batched_shared_expert(
     prequant: &mut PreQuantBuffers,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    let sg = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_gate_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.gate_proj.weight"
-        )],
-    )?;
-    let su = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_up_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.up_proj.weight"
-        )],
-    )?;
-    let sd = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_down_shexp.weight"),
-        &[&format!(
-            "model.layers.{layer}.mlp.shared_expert.down_proj.weight"
-        )],
-    )?;
+    let [sg, su, sd] = resolve_moe_shared_experts(weights, layer, options.moe_cache)?;
     let shexp_dim = infer_shexp_ffn_dim(&sg, hidden_dim, fallback_ffn_dim);
     let expected = hidden_dim * shexp_dim;
     for v in [&sg, &su, &sd] {
@@ -1187,38 +1338,35 @@ fn run_batched_expert_group(
     expert_idx: usize,
     hits: &[(usize, f32)],
     moe: MoeLayerConfig,
-    activation: MoeActivation,
+    options: MoeOptions<'_>,
     use_fused_gu: bool,
     prequant: &mut PreQuantBuffers,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let m = hits.len();
     let e_dim = moe.expert_ffn_dim;
+    let activation = options.activation;
     let mut x_batch = Vec::with_capacity(m * hidden_dim);
     for &(tok, _) in hits {
         x_batch.extend_from_slice(&norm_chunk[tok * hidden_dim..(tok + 1) * hidden_dim]);
     }
-    let d_stack = format!("blk.{layer}.ffn_down_exps.weight");
-    let d_view = resolve_required_expert(
+    let d_view = resolve_down_expert(
         weights,
-        &d_stack,
-        &format!("blk.{layer}.ffn_down_exps.{expert_idx}.weight"),
-        &format!("model.layers.{layer}.mlp.experts.{expert_idx}.down_proj.weight"),
+        layer,
         expert_idx,
         moe.num_experts,
+        options.moe_cache,
     )?;
     prequant.begin_batch(m, hidden_dim);
 
     let mut act = vec![0.0_f32; m * e_dim];
     if use_fused_gu {
-        let gu_stack = format!("blk.{layer}.ffn_gate_up_exps.weight");
-        let gu_view = resolve_required_expert(
+        let gu_view = resolve_gate_up_expert(
             weights,
-            &gu_stack,
-            &format!("blk.{layer}.ffn_gate_up_exps.{expert_idx}.weight"),
-            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_up_proj.weight"),
+            layer,
             expert_idx,
             moe.num_experts,
+            options.moe_cache,
         )?;
         let mut gu = vec![0.0_f32; m * e_dim * 2];
         matmul_prequant_any(&mut gu, &gu_view, &x_batch, prequant, m)?;
@@ -1233,21 +1381,12 @@ fn run_batched_expert_group(
             )?;
         }
     } else {
-        let g_view = resolve_required_expert(
+        let (g_view, u_view) = resolve_gate_and_up_experts(
             weights,
-            &format!("blk.{layer}.ffn_gate_exps.weight"),
-            &format!("blk.{layer}.ffn_gate_exps.{expert_idx}.weight"),
-            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.gate_proj.weight"),
+            layer,
             expert_idx,
             moe.num_experts,
-        )?;
-        let u_view = resolve_required_expert(
-            weights,
-            &format!("blk.{layer}.ffn_up_exps.weight"),
-            &format!("blk.{layer}.ffn_up_exps.{expert_idx}.weight"),
-            &format!("model.layers.{layer}.mlp.experts.{expert_idx}.up_proj.weight"),
-            expert_idx,
-            moe.num_experts,
+            options.moe_cache,
         )?;
         let mut g_buf = vec![0.0_f32; m * e_dim];
         let mut u_buf = vec![0.0_f32; m * e_dim];
@@ -1298,11 +1437,7 @@ pub(crate) fn run_batched_moe_ffn_cached(
     }
     out_chunk.fill(0.0);
 
-    let router_view = resolve_tensor(
-        weights,
-        &format!("blk.{layer}.ffn_gate_inp.weight"),
-        &[&format!("model.layers.{layer}.mlp.gate.weight")],
-    )?;
+    let router_view = resolve_moe_router(weights, layer, options.moe_cache)?;
     ensure_quant_supported("qwen3moe", &router_view)?;
     scratch.prequant.begin_batch(seq_len, hidden_dim);
 
@@ -1339,7 +1474,10 @@ pub(crate) fn run_batched_moe_ffn_cached(
         }
     }
 
-    let use_fused_gu = weights.contains_tensor(&format!("blk.{layer}.ffn_gate_up_exps.weight"));
+    let use_fused_gu = options.moe_cache.map_or_else(
+        || weights.contains_tensor(&format!("blk.{layer}.ffn_gate_up_exps.weight")),
+        |mc| mc.use_fused_gu,
+    );
     for (expert_idx, hits) in per_expert.iter().enumerate() {
         if !hits.is_empty() {
             run_batched_expert_group(
@@ -1350,7 +1488,7 @@ pub(crate) fn run_batched_moe_ffn_cached(
                 expert_idx,
                 hits,
                 moe,
-                options.activation,
+                options,
                 use_fused_gu,
                 &mut scratch.prequant,
                 weights,
@@ -1381,10 +1519,20 @@ pub(crate) fn run_batched_moe_or_dense_ffn_cached(
     let Some(moe_cfg) = moe else {
         return run_batched_dense_swiglu_layer(spec, layer, seq_len, layer_cache, bs, weights);
     };
-    let has_router = weights.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))
-        || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate.weight"));
-    let has_dense = weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight"))
-        || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate_proj.weight"));
+    let mut options = options;
+    if options.moe_cache.is_none() {
+        options.moe_cache = layer_cache.moe.as_ref();
+    }
+    let (has_router, has_dense) = if let Some(mc) = options.moe_cache {
+        (mc.has_router, mc.has_dense_ffn)
+    } else {
+        (
+            weights.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))
+                || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate.weight")),
+            weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight"))
+                || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate_proj.weight")),
+        )
+    };
     if has_router || !has_dense {
         let h_dim = spec.hidden_dim;
         crate::common::norm_rows(

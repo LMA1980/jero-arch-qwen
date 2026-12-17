@@ -7,18 +7,19 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
 
-use crate::cache::CachedDeltaNetLayer;
+use crate::cache::{CachedDeltaNetLayer, CachedMoeLayer, build_cached_moe_layer};
 use crate::common::{
     DenseAttnLayerSpec, PREFILL_CHUNK_TOKENS, PrefillInput, QwenBatchScratch,
     apply_per_head_rmsnorm_into, apply_rope_batch, bounds_err, embed_prefill_chunk,
     embed_token_into, ensure_quant_supported, even_head_dim, is_supported_quant,
     matmul_prequant_any, norm_rows, project_lm_head_prequant, read_required_1d_f32,
     read_required_matrix_f32, resolve_checked_2d, resolve_tensor, run_gqa_causal_batched,
-    sigmoid_f32, validate_prefill_bounds,
+    sigmoid_f32, validate_prefill_bounds, with_qwen_batch_scratch,
 };
 use crate::kernels_compat::{PreQuantBuffers, dot_product_f32, rmsnorm, silu_scalar, swiglu};
 use crate::qwen3_moe::{
     MoeGatingFunc, MoeLayerConfig, MoeOptions, MoeScratch, run_batched_moe_ffn_cached,
+    with_moe_scratch,
 };
 use crate::qwen35::{DeltaNetZGate, run_gguf_deltanet_prenormed_batch};
 
@@ -191,6 +192,7 @@ struct Qwen4ExpLayerCache {
     exp_probs_bias: Option<Arc<[f32]>>,
     shexp_gate: Option<Arc<[f32]>>,
     deltanet: Option<CachedDeltaNetLayer>,
+    moe: Option<CachedMoeLayer>,
 }
 
 #[derive(Debug)]
@@ -255,13 +257,15 @@ fn build_qwen4exp_deltanet_cache(
     } else {
         (None, [0, 0])
     };
-    Ok(Some(CachedDeltaNetLayer {
+    Ok(Some(CachedDeltaNetLayer::from_parts(
+        layer,
+        weights,
         ssm_a,
         ssm_dt_bias,
         ssm_norm,
         ssm_conv1d,
         ssm_conv1d_shape,
-    }))
+    )))
 }
 
 fn build_qwen4exp_layer_cache(
@@ -269,14 +273,8 @@ fn build_qwen4exp_layer_cache(
     layer: usize,
     weights: &dyn ModelWeights,
 ) -> Result<Qwen4ExpLayerCache, K3Error> {
-    let hc_attn_norm =
-        read_opt_vec(weights, &format!("blk.{layer}.hc_attn_norm.weight"), &[])?.map(|v| v.0);
-    let fallback_attn_norm =
-        read_opt_vec(weights, &format!("blk.{layer}.attn_norm.weight"), &[])?.map(|v| v.0);
-    let is_mtp = (weights.contains_tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
-        || weights.contains_tensor(&format!("blk.{layer}.nextn.enorm.weight")))
-        && hc_attn_norm.is_none()
-        && fallback_attn_norm.is_none();
+    let is_mtp = weights.contains_tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
+        || weights.contains_tensor(&format!("blk.{layer}.nextn.enorm.weight"));
     if is_mtp {
         return Ok(Qwen4ExpLayerCache {
             is_mtp: true,
@@ -296,8 +294,13 @@ fn build_qwen4exp_layer_cache(
             exp_probs_bias: None,
             shexp_gate: None,
             deltanet: None,
+            moe: None,
         });
     }
+    let hc_attn_norm =
+        read_opt_vec(weights, &format!("blk.{layer}.hc_attn_norm.weight"), &[])?.map(|v| v.0);
+    let fallback_attn_norm =
+        read_opt_vec(weights, &format!("blk.{layer}.attn_norm.weight"), &[])?.map(|v| v.0);
 
     let hc_ffn_norm =
         read_opt_vec(weights, &format!("blk.{layer}.hc_ffn_norm.weight"), &[])?.map(|v| v.0);
@@ -335,6 +338,8 @@ fn build_qwen4exp_layer_cache(
     )?
     .map(|v| v.0);
     let deltanet = build_qwen4exp_deltanet_cache(layer, weights)?;
+    let moe = (recipe.num_experts > 0)
+        .then(|| build_cached_moe_layer(layer, recipe.num_experts, weights));
 
     Ok(Qwen4ExpLayerCache {
         is_mtp: false,
@@ -354,6 +359,7 @@ fn build_qwen4exp_layer_cache(
         exp_probs_bias,
         shexp_gate,
         deltanet,
+        moe,
     })
 }
 
@@ -1327,8 +1333,7 @@ fn run_qwen4exp_ffn_batch(
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = recipe.hidden_dim;
-    let has_router = weights.contains_tensor(&format!("blk.{layer}.ffn_gate_inp.weight"))
-        || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate.weight"));
+    let has_router = layer_cache.moe.as_ref().is_some_and(|mc| mc.has_router);
     if recipe.num_experts == 0 || !has_router {
         let ffn_dim = recipe.ffn_dim;
         let g_view = resolve_checked_2d(
@@ -1402,6 +1407,7 @@ fn run_qwen4exp_ffn_batch(
             exp_probs_bias: layer_cache.exp_probs_bias.as_deref(),
             expert_weights_scale: recipe.expert_weights_scale,
             expert_weights_norm: recipe.expert_weights_norm,
+            moe_cache: layer_cache.moe.as_ref(),
             ..MoeOptions::default()
         },
         moe_scratch,
@@ -1746,15 +1752,10 @@ impl ArchRecipe for Qwen4ExpRecipe {
         let mut moe_scratch = MoeScratch::new(hidden_dim, self.expert_ffn_dim, self.num_experts);
 
         let compute_logits = ctx.compute_logits();
-        let mut final_logits = if compute_logits {
-            vec![0.0_f32; ctx.logits().len()]
-        } else {
-            Vec::new()
-        };
-
         let use_ple = self.ple_head_dim > 0
             && self.ple_n_heads > 0
             && weights.contains_tensor("per_layer_token_embd.weight");
+        let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
 
         let mut offset = 0usize;
         while offset < total_new {
@@ -1799,20 +1800,17 @@ impl ArchRecipe for Qwen4ExpRecipe {
                 &mut res_hc,
                 &mut bs,
                 &mut moe_scratch,
-                ctx.kv_cache_mut(),
+                kv_cache,
                 weights,
             )?;
-            if offset + chunk_len == total_new && compute_logits {
+            if offset + chunk_len == total_new && compute_logits && !final_logits.is_empty() {
                 let hc_dim = self.hc_mult * hidden_dim;
                 let last_hc = &res_hc[(chunk_len - 1) * hc_dim..chunk_len * hc_dim];
-                finalize_qwen4exp_head(self, &cache, last_hc, &mut final_logits, &mut bs, weights)?;
+                finalize_qwen4exp_head(self, &cache, last_hc, final_logits, &mut bs, weights)?;
             }
             offset += chunk_len;
         }
 
-        if compute_logits {
-            ctx.logits_mut().copy_from_slice(&final_logits);
-        }
         ctx.advance_position(total_new)?;
         Ok(())
     }
@@ -1832,44 +1830,55 @@ impl ArchRecipe for Qwen4ExpRecipe {
         let pos = ctx.position();
         let hidden_dim = self.hidden_dim;
         let cache = get_or_build_qwen4exp_cache(self, weights)?;
-        let mut bs = QwenBatchScratch::new(self.attn_spec(), 1);
-        let mut moe_scratch = MoeScratch::new(hidden_dim, self.expert_ffn_dim, self.num_experts);
-        embed_token_into(tok, &mut bs.hidden[..hidden_dim], weights)?;
-        let mut res_hc =
-            init_res_hc_from_embeds(&bs.hidden[..hidden_dim], 1, self.hc_mult, hidden_dim);
-        let ple_emb = if self.ple_head_dim > 0
-            && self.ple_n_heads > 0
-            && weights.contains_tensor("per_layer_token_embd.weight")
-        {
-            Some(gather_ple_embeddings(
-                self,
-                &cache,
-                None,
-                Some(tok),
-                0,
-                1,
-                weights,
-            )?)
-        } else {
-            None
-        };
-        let mut step_logits = vec![0.0_f32; ctx.logits().len()];
-        run_qwen4exp_chunk(
-            self,
-            pos,
-            1,
-            &cache,
-            ple_emb.as_deref(),
-            &mut res_hc,
-            &mut bs,
-            &mut moe_scratch,
-            ctx.kv_cache_mut(),
-            weights,
-        )?;
-        if !step_logits.is_empty() {
-            finalize_qwen4exp_head(self, &cache, &res_hc, &mut step_logits, &mut bs, weights)?;
-        }
-        ctx.logits_mut().copy_from_slice(&step_logits);
+        with_qwen_batch_scratch(self.attn_spec(), 1, |bs| {
+            with_moe_scratch(
+                hidden_dim,
+                self.expert_ffn_dim,
+                self.num_experts,
+                |moe_scratch| {
+                    embed_token_into(tok, &mut bs.hidden[..hidden_dim], weights)?;
+                    let mut res_hc = init_res_hc_from_embeds(
+                        &bs.hidden[..hidden_dim],
+                        1,
+                        self.hc_mult,
+                        hidden_dim,
+                    );
+                    let ple_emb = if self.ple_head_dim > 0
+                        && self.ple_n_heads > 0
+                        && weights.contains_tensor("per_layer_token_embd.weight")
+                    {
+                        Some(gather_ple_embeddings(
+                            self,
+                            &cache,
+                            None,
+                            Some(tok),
+                            0,
+                            1,
+                            weights,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+                    run_qwen4exp_chunk(
+                        self,
+                        pos,
+                        1,
+                        &cache,
+                        ple_emb.as_deref(),
+                        &mut res_hc,
+                        bs,
+                        moe_scratch,
+                        kv_cache,
+                        weights,
+                    )?;
+                    if !step_logits.is_empty() {
+                        finalize_qwen4exp_head(self, &cache, &res_hc, step_logits, bs, weights)?;
+                    }
+                    Ok(())
+                },
+            )
+        })?;
         ctx.advance_position(1)?;
         Ok(())
     }

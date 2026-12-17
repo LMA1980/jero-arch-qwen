@@ -5,11 +5,12 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, VectorKernel, apply_rope_inplace,
-    dequantize_token_row, gated_deltanet_step_f32, gqa_causal_attention_f32,
-    gqa_causal_attention_prefill_f32, matmul_prequant_q8_parallel, matmul_quant_parallel,
-    mla_absorbed_attention_f32, pool_and_l2_normalize_f32, silu_scalar_f32, softplus_f32,
-    swiglu_f32, vec_dot_bf16, vec_dot_f16,
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, RopeType, VectorKernel,
+    apply_rope_inplace, apply_rope_with_cos_sin, compute_rope_cos_sin, dequantize_token_row,
+    gated_deltanet_step_f32, gqa_causal_attention_f32, gqa_causal_attention_prefill_f32,
+    matmul_prequant_q8_parallel, matmul_quant_parallel, mla_absorbed_attention_f32,
+    pool_and_l2_normalize_f32, precompute_rope_inv_freq, silu_scalar_f32, softplus_f32, swiglu_f32,
+    vec_dot_bf16, vec_dot_f16,
 };
 
 /// Returns `true` when `quant` is supported by the active Qwen / `DeepSeek2` backend.
@@ -189,6 +190,95 @@ pub(crate) fn apply_rope(
                 let x1 = head[pair + half];
                 head[pair] = x0 * cos_v - x1 * sin_v;
                 head[pair + half] = x0 * sin_v + x1 * cos_v;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn precompute_neox_inv_freq(head_dim: usize, theta: f32) -> Result<Vec<f32>, K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        precompute_rope_inv_freq(head_dim, theta, None, head_dim)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        if head_dim < 2 || head_dim % 2 != 0 || !theta.is_finite() || theta <= 0.0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "rope".to_owned(),
+                reason: format!("invalid RoPE geometry head_dim={head_dim}, theta={theta}"),
+            });
+        }
+        let half = head_dim / 2;
+        #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
+        let hd_f = head_dim as f32;
+        let mut out = vec![0.0_f32; half];
+        for (pair, slot) in out.iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "pair index fits cleanly in f32")]
+            let exp = -((2 * pair) as f32) / hd_f;
+            *slot = theta.powf(exp);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn compute_rope_cos_sin_table(
+    pos: usize,
+    theta: f32,
+    inv_freq: &[f32],
+    cos_out: &mut [f32],
+    sin_out: &mut [f32],
+) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        compute_rope_cos_sin(pos, theta, 1.0_f32, Some(inv_freq), cos_out, sin_out)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = theta;
+        #[expect(clippy::cast_precision_loss, reason = "position fits cleanly in f32")]
+        let pos_f = pos as f32;
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let (s, c) = (pos_f * freq).sin_cos();
+            cos_out[i] = c;
+            sin_out[i] = s;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_neox_rope_with_cos_sin(
+    qk: &mut [f32],
+    head_dim: usize,
+    cos: &[f32],
+    sin: &[f32],
+) -> Result<(), K3Error> {
+    if head_dim < 2 || head_dim % 2 != 0 || qk.len() % head_dim != 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "rope".to_owned(),
+            reason: format!(
+                "invalid RoPE dimensions: vec_len={}, head_dim={head_dim}",
+                qk.len()
+            ),
+        });
+    }
+    let num_heads = qk.len() / head_dim;
+    #[cfg(feature = "with-kernels")]
+    {
+        apply_rope_with_cos_sin(qk, num_heads, head_dim, head_dim, RopeType::NeoX, cos, sin)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = num_heads;
+        let half = head_dim / 2;
+        for head in qk.chunks_exact_mut(head_dim) {
+            for pair in 0..half {
+                let c = cos[pair];
+                let s = sin[pair];
+                let x0 = head[pair];
+                let x1 = head[pair + half];
+                head[pair] = x0 * c - x1 * s;
+                head[pair + half] = x0 * s + x1 * c;
             }
         }
         Ok(())

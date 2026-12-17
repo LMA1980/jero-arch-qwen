@@ -2355,3 +2355,80 @@ fn test_iq_quant_admission_across_all_recipes() {
     matvec_any(&mut out, &view, &input).expect("IQ4_XS matvec succeeds");
     assert!(out[0].is_finite());
 }
+
+#[test]
+fn test_qwen35_and_qwen4exp_mtp_layer_with_attn_norm_skipped() {
+    let mut w35 = build_qwen35_gguf_style_weights(16, 24, 16, true, false);
+    w35.insert_filled("blk.2.attn_norm.weight", &[16], 1.0);
+    let recipe35 = Qwen35Recipe {
+        num_layers: 3,
+        hidden_dim: 16,
+        ffn_dim: 24,
+        n_heads_q: 4,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        full_attention_interval: 2,
+    };
+    let mut kv35 = vec![0.0_f32; 3 * 16 * 16];
+    let mut logits35 = vec![0.0_f32; 16];
+    let mut ctx35 = ExecutionContext::new(&[1, 2], 16, &mut logits35, &mut kv35).unwrap();
+    recipe35
+        .prefill_step(&mut ctx35, &w35)
+        .expect("qwen35 prefill skips MTP layer with attn_norm");
+    ctx35.prepare_decode(3).unwrap();
+    recipe35
+        .decode_step(&mut ctx35, &w35)
+        .expect("qwen35 decode skips MTP layer with attn_norm");
+    assert!(logits35.iter().all(|v| v.is_finite()));
+
+    let mut w4 = build_qwen4exp_test_weights();
+    w4.insert_filled("blk.3.hc_attn_norm.weight", &[16], 1.0);
+    w4.insert_filled("blk.3.nextn.eh_proj.weight", &[16, 8], 0.01);
+    let recipe4 = Qwen4ExpRecipe {
+        num_layers: 4,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        full_attention_interval: 2,
+        hc_mult: 2,
+        hc_low_rank: 4,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+        expert_weights_scale: 1.0,
+        expert_weights_norm: true,
+        kv_layer_idx: vec![0, 1, 1, 1],
+        indexer_n_head: 2,
+        indexer_head_size: 4,
+        indexer_top_k: 2,
+        indexer_kpool: 1,
+        ple_head_dim: 4,
+        ple_n_heads: 2,
+        ple_conv_kernel: 2,
+        ple_ngram_size: 2,
+        ple_layer_multipliers: vec![131, 257],
+        ple_head_offsets: vec![0, 8],
+        ple_head_vocab_sizes: vec![8, 8],
+        eos_token_id: 15,
+    };
+    let mut kv4 = vec![0.0_f32; 4 * 256];
+    let mut logits4 = vec![0.0_f32; 16];
+    let mut ctx4 = ExecutionContext::new(&[1, 2], 16, &mut logits4, &mut kv4).unwrap();
+    recipe4
+        .prefill_step(&mut ctx4, &w4)
+        .expect("qwen4exp prefill skips MTP layer with hc_attn_norm");
+    ctx4.prepare_decode(3).unwrap();
+    recipe4
+        .decode_step(&mut ctx4, &w4)
+        .expect("qwen4exp decode skips MTP layer with hc_attn_norm");
+    assert!(logits4.iter().all(|v| v.is_finite()));
+}
