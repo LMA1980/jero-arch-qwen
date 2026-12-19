@@ -5,14 +5,12 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, Q8_0_BLOCK_ELEMENTS, Q8_K_BLOCK_ELEMENTS,
-    QuantizedInputQ8_0, QuantizedInputQ8K, VectorKernel, apply_rope_inplace, dequantize_token_row,
+    AttentionMaskConfig, BaselineKernel, PreQuantizedInput, RopeType, VectorKernel,
+    apply_rope_inplace, apply_rope_with_cos_sin, compute_rope_cos_sin, dequantize_token_row,
     gated_deltanet_step_f32, gqa_causal_attention_f32, gqa_causal_attention_prefill_f32,
-    matmul_quant_parallel, matvec_prequant_i2_s, matvec_prequant_q4_0, matvec_prequant_q4_k,
-    matvec_prequant_q5_0, matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0,
-    mla_absorbed_attention_f32, pool_and_l2_normalize_f32, swiglu_f32, vec_dot_bf16, vec_dot_f16,
-    vec_dot_i2_s, vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_1,
-    vec_dot_q5_0, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    matmul_prequant_q8_parallel, matmul_quant_parallel, mla_absorbed_attention_f32,
+    pool_and_l2_normalize_f32, precompute_rope_inv_freq, silu_scalar_f32, softplus_f32, swiglu_f32,
+    vec_dot_bf16, vec_dot_f16,
 };
 
 /// Returns `true` when `quant` is supported by the active Qwen / `DeepSeek2` backend.
@@ -36,6 +34,14 @@ pub(crate) const fn is_supported_quant(quant: QuantType) -> bool {
                 | QuantType::Q6_K
                 | QuantType::Q8_0
                 | QuantType::IQ4_NL
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ1_S
+                | QuantType::IQ1_M
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
         )
     }
     #[cfg(not(feature = "with-kernels"))]
@@ -184,6 +190,113 @@ pub(crate) fn apply_rope(
                 let x1 = head[pair + half];
                 head[pair] = x0 * cos_v - x1 * sin_v;
                 head[pair + half] = x0 * sin_v + x1 * cos_v;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn precompute_neox_inv_freq(head_dim: usize, theta: f32) -> Result<Vec<f32>, K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        precompute_rope_inv_freq(head_dim, theta, None, head_dim)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        if head_dim < 2 || head_dim % 2 != 0 || !theta.is_finite() || theta <= 0.0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "rope".to_owned(),
+                reason: format!("invalid RoPE geometry head_dim={head_dim}, theta={theta}"),
+            });
+        }
+        let half = head_dim / 2;
+        #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
+        let hd_f = head_dim as f32;
+        let mut out = vec![0.0_f32; half];
+        for (pair, slot) in out.iter_mut().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "pair index fits cleanly in f32")]
+            let exp = -((2 * pair) as f32) / hd_f;
+            *slot = theta.powf(exp);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn compute_rope_cos_sin_table(
+    pos: usize,
+    theta: f32,
+    inv_freq: &[f32],
+    cos_out: &mut [f32],
+    sin_out: &mut [f32],
+) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        compute_rope_cos_sin(pos, theta, 1.0_f32, Some(inv_freq), cos_out, sin_out)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = theta;
+        if cos_out.len() < inv_freq.len() || sin_out.len() < inv_freq.len() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "rope_cos_sin".to_owned(),
+                offset: 0,
+                byte_len: inv_freq.len(),
+                buffer_len: cos_out.len().min(sin_out.len()),
+                reason: "RoPE cos/sin output slice shorter than inv_freq".to_owned(),
+            });
+        }
+        #[expect(clippy::cast_precision_loss, reason = "position fits cleanly in f32")]
+        let pos_f = pos as f32;
+        for (i, &freq) in inv_freq.iter().enumerate() {
+            let (s, c) = (pos_f * freq).sin_cos();
+            cos_out[i] = c;
+            sin_out[i] = s;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn apply_neox_rope_with_cos_sin(
+    qk: &mut [f32],
+    head_dim: usize,
+    cos: &[f32],
+    sin: &[f32],
+) -> Result<(), K3Error> {
+    if head_dim < 2 || head_dim % 2 != 0 || qk.len() % head_dim != 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "rope".to_owned(),
+            reason: format!(
+                "invalid RoPE dimensions: vec_len={}, head_dim={head_dim}",
+                qk.len()
+            ),
+        });
+    }
+    let num_heads = qk.len() / head_dim;
+    #[cfg(feature = "with-kernels")]
+    {
+        apply_rope_with_cos_sin(qk, num_heads, head_dim, head_dim, RopeType::NeoX, cos, sin)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let _ = num_heads;
+        let half = head_dim / 2;
+        if cos.len() < half || sin.len() < half {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "rope_cos_sin".to_owned(),
+                offset: 0,
+                byte_len: half,
+                buffer_len: cos.len().min(sin.len()),
+                reason: "RoPE cos/sin slice shorter than head_dim / 2".to_owned(),
+            });
+        }
+        for head in qk.chunks_exact_mut(head_dim) {
+            for pair in 0..half {
+                let c = cos[pair];
+                let s = sin[pair];
+                let x0 = head[pair];
+                let x1 = head[pair + half];
+                head[pair] = x0 * c - x1 * s;
+                head[pair + half] = x0 * s + x1 * c;
             }
         }
         Ok(())
@@ -547,7 +660,17 @@ pub(crate) fn dequantize_row(
         let raw = view.as_bytes();
         match view.quant() {
             QuantType::F32 => {
-                let base = row_idx * cols * 4;
+                let base = row_idx.saturating_mul(cols).saturating_mul(4);
+                let needed = base.saturating_add(out.len().saturating_mul(4));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "F32 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 4;
                     *slot =
@@ -556,7 +679,17 @@ pub(crate) fn dequantize_row(
                 Ok(())
             }
             QuantType::F16 => {
-                let base = row_idx * cols * 2;
+                let base = row_idx.saturating_mul(cols).saturating_mul(2);
+                let needed = base.saturating_add(out.len().saturating_mul(2));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "F16 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 2;
                     *slot = f16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
@@ -564,7 +697,17 @@ pub(crate) fn dequantize_row(
                 Ok(())
             }
             QuantType::BF16 => {
-                let base = row_idx * cols * 2;
+                let base = row_idx.saturating_mul(cols).saturating_mul(2);
+                let needed = base.saturating_add(out.len().saturating_mul(2));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "BF16 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 2;
                     *slot = bf16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
@@ -580,104 +723,111 @@ pub(crate) fn dequantize_row(
     }
 }
 
-#[cfg(feature = "with-kernels")]
-#[derive(Debug)]
-pub(crate) struct PreQuantBuffers {
-    q8k: QuantizedInputQ8K,
-    q8_0: QuantizedInputQ8_0,
+#[inline]
+pub(crate) fn silu_scalar(x: f32) -> f32 {
+    #[cfg(feature = "with-kernels")]
+    {
+        silu_scalar_f32(x)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        if x < -20.0 {
+            0.0_f32
+        } else if x > 20.0 {
+            x
+        } else {
+            x / (1.0_f32 + (-x).exp())
+        }
+    }
 }
 
-#[cfg(not(feature = "with-kernels"))]
-#[derive(Debug)]
-pub(crate) struct PreQuantBuffers;
-
-impl PreQuantBuffers {
-    pub(crate) fn with_capacity(max_cols: usize) -> Self {
-        #[cfg(feature = "with-kernels")]
-        {
-            Self {
-                q8k: QuantizedInputQ8K::with_capacity_elements(max_cols),
-                q8_0: QuantizedInputQ8_0::with_capacity_elements(max_cols),
-            }
-        }
-        #[cfg(not(feature = "with-kernels"))]
-        {
-            let _ = max_cols;
-            Self
+#[inline]
+pub(crate) fn softplus_scalar(x: f32) -> f32 {
+    #[cfg(feature = "with-kernels")]
+    {
+        softplus_f32(x)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        if x > 20.0 {
+            x
+        } else if x < -20.0 {
+            x.exp()
+        } else {
+            x.exp().ln_1p()
         }
     }
 }
 
 #[cfg(feature = "with-kernels")]
-const fn needs_q8k_prequant(quant: QuantType) -> bool {
-    matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+#[derive(Debug, Default)]
+pub(crate) struct PreQuantBuffers {
+    inner: PreQuantizedInput,
 }
 
-#[cfg(feature = "with-kernels")]
-const fn needs_q8_0_prequant(quant: QuantType) -> bool {
-    matches!(
-        quant,
-        QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0 | QuantType::I2_S
-    )
+#[cfg(not(feature = "with-kernels"))]
+#[derive(Debug, Default)]
+pub(crate) struct PreQuantBuffers;
+
+impl PreQuantBuffers {
+    pub(crate) fn with_capacity(_max_cols: usize) -> Self {
+        #[cfg(feature = "with-kernels")]
+        {
+            Self {
+                inner: PreQuantizedInput::new(),
+            }
+        }
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            Self
+        }
+    }
+
+    #[cfg_attr(
+        not(feature = "with-kernels"),
+        expect(
+            clippy::unused_self,
+            reason = "no-default-features PreQuantBuffers is a zero-sized marker"
+        )
+    )]
+    pub(crate) fn begin_batch(&mut self, m: usize, k: usize) {
+        #[cfg(feature = "with-kernels")]
+        {
+            self.inner.begin_batch(m, k);
+        }
+        #[cfg(not(feature = "with-kernels"))]
+        {
+            let _ = (m, k);
+        }
+    }
 }
 
 #[cfg_attr(
     not(feature = "with-kernels"),
     expect(
         clippy::unnecessary_wraps,
-        reason = "with-kernels feature path returns K3Error on invalid input lengths"
+        reason = "with-kernels feature path forwards matmul_prequant_q8_parallel Result"
     )
 )]
-pub(crate) fn prepare_prequant_for_views(
-    input: &[f32],
-    views: &[&TensorView<'_>],
-    bufs: &mut PreQuantBuffers,
-) -> Result<(bool, bool), K3Error> {
-    #[cfg(feature = "with-kernels")]
-    {
-        let want_q8k = input.len() % Q8_K_BLOCK_ELEMENTS == 0
-            && views.iter().any(|v| needs_q8k_prequant(v.quant()));
-        if want_q8k {
-            bufs.q8k.quantize_into(input)?;
-        }
-        let want_q8_0 = input.len() % Q8_0_BLOCK_ELEMENTS == 0
-            && views.iter().any(|v| needs_q8_0_prequant(v.quant()));
-        if want_q8_0 {
-            bufs.q8_0.quantize_into(input)?;
-        }
-        Ok((want_q8k, want_q8_0))
-    }
-    #[cfg(not(feature = "with-kernels"))]
-    {
-        let _ = (input, views, bufs);
-        Ok((false, false))
-    }
-}
-
-pub(crate) fn try_matvec_prequant(
+pub(crate) fn try_matmul_prequant_parallel(
     out: &mut [f32],
     weights: &TensorView<'_>,
-    bufs: &PreQuantBuffers,
-    has_q8k: bool,
-    has_q8_0: bool,
-) -> Option<Result<(), K3Error>> {
+    inputs: &[f32],
+    bufs: &mut PreQuantBuffers,
+    m: usize,
+) -> Result<bool, K3Error> {
     #[cfg(feature = "with-kernels")]
     {
-        match weights.quant() {
-            QuantType::Q4_K_M if has_q8k => Some(matvec_prequant_q4_k(out, weights, &bufs.q8k)),
-            QuantType::Q5_K if has_q8k => Some(matvec_prequant_q5_k(out, weights, &bufs.q8k)),
-            QuantType::Q6_K if has_q8k => Some(matvec_prequant_q6_k(out, weights, &bufs.q8k)),
-            QuantType::Q8_0 if has_q8_0 => Some(matvec_prequant_q8_0(out, weights, &bufs.q8_0)),
-            QuantType::Q4_0 if has_q8_0 => Some(matvec_prequant_q4_0(out, weights, &bufs.q8_0)),
-            QuantType::Q5_0 if has_q8_0 => Some(matvec_prequant_q5_0(out, weights, &bufs.q8_0)),
-            QuantType::I2_S if has_q8_0 => Some(matvec_prequant_i2_s(out, weights, &bufs.q8_0)),
-            _ => None,
+        if m == 1 && weights.quant() == QuantType::F32 {
+            return Ok(false);
         }
+        matmul_prequant_q8_parallel(out, weights, inputs, &mut bufs.inner, m)?;
+        Ok(true)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
-        let _ = (out, weights, bufs, has_q8k, has_q8_0);
-        None
+        let _ = (out, weights, inputs, bufs, m);
+        Ok(false)
     }
 }
 
@@ -696,6 +846,9 @@ pub(crate) fn try_matmul_quant_parallel(
 ) -> Result<bool, K3Error> {
     #[cfg(feature = "with-kernels")]
     {
+        if m == 1 && weights.quant() == QuantType::F32 {
+            return Ok(false);
+        }
         matmul_quant_parallel(out, weights, inputs, m)?;
         Ok(true)
     }
@@ -820,18 +973,7 @@ pub(crate) fn dispatch_non_f32_matvec(
         match weights.quant() {
             QuantType::F16 => vec_dot_f16(out, weights, input),
             QuantType::BF16 => vec_dot_bf16(out, weights, input),
-            QuantType::Q4_0 => vec_dot_q4_0(out, weights, input),
-            QuantType::Q4_1 => vec_dot_q4_1(out, weights, input),
-            QuantType::Q5_0 => vec_dot_q5_0(out, weights, input),
-            QuantType::Q5_1 => vec_dot_q5_1(out, weights, input),
-            QuantType::Q8_0 => vec_dot_q8_0(out, weights, input),
-            QuantType::Q2_K => vec_dot_q2_k(out, weights, input),
-            QuantType::Q3_K => vec_dot_q3_k(out, weights, input),
-            QuantType::Q4_K_M => BaselineKernel::new().vec_dot_q4_k_m(out, weights, input),
-            QuantType::Q5_K => vec_dot_q5_k(out, weights, input),
-            QuantType::Q6_K => vec_dot_q6_k(out, weights, input),
-            QuantType::IQ4_NL => vec_dot_iq4_nl(out, weights, input),
-            QuantType::I2_S => vec_dot_i2_s(out, weights, input),
+            other if is_supported_quant(other) => matmul_quant_parallel(out, weights, input, 1),
             other => Err(K3Error::unsupported_tensor_quant(
                 "qwen",
                 weights.name(),
@@ -844,7 +986,17 @@ pub(crate) fn dispatch_non_f32_matvec(
         let raw = weights.as_bytes();
         let rows = out.len();
         let cols = input.len();
-        let stride_bytes = cols * 2;
+        let stride_bytes = cols.saturating_mul(2);
+        let needed_bytes = rows.saturating_mul(stride_bytes);
+        if raw.len() < needed_bytes {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: 0,
+                byte_len: needed_bytes,
+                buffer_len: raw.len(),
+                reason: "F16/BF16 weight tensor shorter than rows * cols".to_owned(),
+            });
+        }
         let mut chunk_buf = [0.0_f32; 256];
         match weights.quant() {
             QuantType::F16 | QuantType::BF16 => {

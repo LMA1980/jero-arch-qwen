@@ -1637,3 +1637,798 @@ fn test_qwen_model_cache_no_stale_hit_across_distinct_models() {
         "distinct models must not reuse stale cached norm weights"
     );
 }
+
+fn fill_pattern(len: usize, seed: usize, scale: f32) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            #[expect(clippy::cast_precision_loss, reason = "small synthetic test index")]
+            let raw = (((i * 7 + seed * 13) % 17) as f32) - 8.0;
+            raw * scale
+        })
+        .collect()
+}
+
+fn insert_test_dense_ffn(
+    w: &mut OwnedWeights,
+    layer: usize,
+    hidden: usize,
+    ffn: usize,
+    seed: usize,
+) {
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_gate.weight"),
+        &[hidden, ffn],
+        &fill_pattern(hidden * ffn, seed, 0.04),
+    );
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_up.weight"),
+        &[hidden, ffn],
+        &fill_pattern(hidden * ffn, seed + 1, 0.04),
+    );
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_down.weight"),
+        &[ffn, hidden],
+        &fill_pattern(ffn * hidden, seed + 2, 0.04),
+    );
+}
+
+fn insert_test_moe_block(
+    w: &mut OwnedWeights,
+    layer: usize,
+    hidden: usize,
+    expert_ffn: usize,
+    n_experts: usize,
+    shexp_gate: bool,
+    seed: usize,
+) {
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_gate_inp.weight"),
+        &[hidden, n_experts],
+        &fill_pattern(hidden * n_experts, seed, 0.05),
+    );
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_gate_exps.weight"),
+        &[hidden, expert_ffn, n_experts],
+        &fill_pattern(hidden * expert_ffn * n_experts, seed + 1, 0.02),
+    );
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_up_exps.weight"),
+        &[hidden, expert_ffn, n_experts],
+        &fill_pattern(hidden * expert_ffn * n_experts, seed + 2, 0.02),
+    );
+    w.insert_f32(
+        &format!("blk.{layer}.ffn_down_exps.weight"),
+        &[expert_ffn, hidden, n_experts],
+        &fill_pattern(expert_ffn * hidden * n_experts, seed + 3, 0.02),
+    );
+    if shexp_gate {
+        w.insert_filled(
+            &format!("blk.{layer}.ffn_gate_inp_shexp.weight"),
+            &[hidden],
+            0.15,
+        );
+    }
+    w.insert_filled(
+        &format!("blk.{layer}.ffn_gate_shexp.weight"),
+        &[hidden, expert_ffn],
+        0.03,
+    );
+    w.insert_filled(
+        &format!("blk.{layer}.ffn_up_shexp.weight"),
+        &[hidden, expert_ffn],
+        0.03,
+    );
+    w.insert_filled(
+        &format!("blk.{layer}.ffn_down_shexp.weight"),
+        &[expert_ffn, hidden],
+        0.03,
+    );
+}
+
+fn build_qwen35_gguf_style_weights(
+    hidden: usize,
+    ffn: usize,
+    vocab: usize,
+    merged_ssm: bool,
+    with_moe: bool,
+) -> OwnedWeights {
+    let mut w = OwnedWeights::new(true);
+    w.insert_f32(
+        "token_embd.weight",
+        &[hidden, vocab],
+        &fill_pattern(hidden * vocab, 1, 0.03),
+    );
+    w.insert_filled("output_norm.weight", &[hidden], 1.0);
+
+    let key_dim = 4usize;
+    let value_dim = 16usize;
+    let conv_dim = 2 * key_dim + value_dim;
+    w.insert_filled("blk.0.attn_norm.weight", &[hidden], 1.0);
+    w.insert_filled("blk.0.post_attention_norm.weight", &[hidden], 1.0);
+    if merged_ssm {
+        let in_dim = conv_dim + value_dim;
+        w.insert_f32(
+            "blk.0.ssm_in.weight",
+            &[hidden, in_dim],
+            &fill_pattern(hidden * in_dim, 2, 0.03),
+        );
+        w.insert_f32(
+            "blk.0.ssm_ba.weight",
+            &[hidden, 8],
+            &fill_pattern(hidden * 8, 3, 0.04),
+        );
+    } else {
+        w.insert_f32(
+            "blk.0.attn_qkv.weight",
+            &[hidden, conv_dim],
+            &fill_pattern(hidden * conv_dim, 2, 0.03),
+        );
+        w.insert_f32(
+            "blk.0.attn_gate.weight",
+            &[hidden, value_dim],
+            &fill_pattern(hidden * value_dim, 4, 0.03),
+        );
+        w.insert_f32(
+            "blk.0.ssm_beta.weight",
+            &[hidden, 4],
+            &fill_pattern(hidden * 4, 5, 0.04),
+        );
+        w.insert_f32(
+            "blk.0.ssm_alpha.weight",
+            &[hidden, 4],
+            &fill_pattern(hidden * 4, 6, 0.04),
+        );
+    }
+    w.insert_filled("blk.0.ssm_conv1d.weight", &[3, conv_dim], 0.15);
+    w.insert_filled("blk.0.ssm_dt.bias", &[4], 0.1);
+    w.insert_filled("blk.0.ssm_a", &[4], -0.25);
+    w.insert_filled("blk.0.ssm_norm.weight", &[4], 1.0);
+    w.insert_f32(
+        "blk.0.ssm_out.weight",
+        &[value_dim, hidden],
+        &fill_pattern(value_dim * hidden, 7, 0.03),
+    );
+
+    w.insert_filled("blk.1.attn_norm.weight", &[hidden], 1.0);
+    w.insert_filled("blk.1.post_attention_norm.weight", &[hidden], 1.0);
+    w.insert_f32(
+        "blk.1.attn_q.weight",
+        &[hidden, 2 * 16],
+        &fill_pattern(hidden * 32, 8, 0.04),
+    );
+    w.insert_f32(
+        "blk.1.attn_k.weight",
+        &[hidden, 8],
+        &fill_pattern(hidden * 8, 9, 0.04),
+    );
+    w.insert_f32(
+        "blk.1.attn_v.weight",
+        &[hidden, 8],
+        &fill_pattern(hidden * 8, 10, 0.04),
+    );
+    w.insert_f32(
+        "blk.1.attn_output.weight",
+        &[16, hidden],
+        &fill_pattern(16 * hidden, 11, 0.04),
+    );
+    w.insert_filled("blk.1.attn_q_norm.weight", &[4], 1.0);
+    w.insert_filled("blk.1.attn_k_norm.weight", &[4], 1.0);
+
+    for l in 0..2 {
+        if with_moe {
+            insert_test_moe_block(&mut w, l, hidden, 8, 4, true, 12 + l * 4);
+        } else {
+            insert_test_dense_ffn(&mut w, l, hidden, ffn, 12 + l * 3);
+        }
+    }
+    w.insert_filled("blk.2.nextn.eh_proj.weight", &[2 * hidden, hidden], 0.01);
+    w.insert_filled("blk.2.nextn.enorm.weight", &[hidden], 1.0);
+    w
+}
+
+#[test]
+fn test_qwen35_gguf_schemas_head_mismatch_mtp_and_shexp_gate() {
+    let base = Qwen35Recipe {
+        num_layers: 3,
+        hidden_dim: 16,
+        ffn_dim: 24,
+        n_heads_q: 4,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        full_attention_interval: 2,
+    };
+
+    for merged in [false, true] {
+        let w = build_qwen35_gguf_style_weights(16, 24, 16, merged, false);
+        let mut kv_batched = vec![0.0_f32; 3 * 512];
+        let mut logits_batched = vec![0.0_f32; 16];
+        let mut ctx_b =
+            ExecutionContext::new(&[1, 3, 5], 32, &mut logits_batched, &mut kv_batched).unwrap();
+        base.prefill_step(&mut ctx_b, &w)
+            .expect("qwen35 gguf batched prefill");
+        ctx_b.prepare_decode(7).unwrap();
+        base.decode_step(&mut ctx_b, &w)
+            .expect("qwen35 gguf decode");
+
+        let mut kv_seq = vec![0.0_f32; 3 * 512];
+        let mut logits_seq = vec![0.0_f32; 16];
+        for (idx, &tok) in [1_u32, 3, 5, 7].iter().enumerate() {
+            let mut ctx_s = ExecutionContext::new(&[], 32, &mut logits_seq, &mut kv_seq).unwrap();
+            ctx_s.advance_position(idx).unwrap();
+            ctx_s.prepare_decode(tok).unwrap();
+            base.decode_step(&mut ctx_s, &w).unwrap();
+        }
+        let max_diff = logits_batched
+            .iter()
+            .zip(logits_seq.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "qwen35 batched vs seq parity (merged={merged}, diff={max_diff})"
+        );
+    }
+
+    let moe = Qwen35MoeRecipe {
+        base,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+    };
+    let w_moe = build_qwen35_gguf_style_weights(16, 24, 16, true, true);
+    let mut kv_m = vec![0.0_f32; 3 * 512];
+    let mut logits_m = vec![0.0_f32; 16];
+    let mut ctx_m = ExecutionContext::new(&[2, 4], 32, &mut logits_m, &mut kv_m).unwrap();
+    moe.prefill_step(&mut ctx_m, &w_moe)
+        .expect("qwen35moe prefill with shexp_gate");
+    assert!(logits_m.iter().all(|v| v.is_finite()) && logits_m.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[test]
+fn test_deepseek2_q_lora_zero_kv_b_3d_kb_vb_dense_lead_and_batched() {
+    let mut recipe = DeepSeek2Recipe {
+        num_layers: 2,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads: 2,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        mla: DeepSeek2MlaConfig {
+            kv_lora_rank: 4,
+            q_lora_rank: Some(0),
+            qk_nope_head_dim: 4,
+            qk_rope_head_dim: 2,
+            v_head_dim: 4,
+        },
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+    };
+
+    let mut w = OwnedWeights::new(true);
+    w.insert_f32("token_embd.weight", &[8, 16], &fill_pattern(128, 1, 0.04));
+    w.insert_filled("output_norm.weight", &[8], 1.0);
+    for l in 0..2 {
+        w.insert_filled(&format!("blk.{l}.attn_norm.weight"), &[8], 1.0);
+        w.insert_filled(&format!("blk.{l}.ffn_norm.weight"), &[8], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_q.weight"),
+            &[8, 2 * 6],
+            &fill_pattern(96, 2 + l, 0.04),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_kv_a_mqa.weight"),
+            &[8, 6],
+            &fill_pattern(48, 4 + l, 0.04),
+        );
+        w.insert_filled(&format!("blk.{l}.attn_kv_a_norm.weight"), &[4], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_output.weight"),
+            &[8, 8],
+            &fill_pattern(64, 6 + l, 0.04),
+        );
+    }
+    w.insert_f32(
+        "blk.0.attn_kv_b.weight",
+        &[4, 2 * 8],
+        &fill_pattern(64, 9, 0.05),
+    );
+    insert_test_dense_ffn(&mut w, 0, 8, 12, 10);
+    w.insert_f32(
+        "blk.1.attn_k_b.weight",
+        &[4, 4, 2],
+        &fill_pattern(32, 13, 0.05),
+    );
+    w.insert_f32(
+        "blk.1.attn_v_b.weight",
+        &[4, 4, 2],
+        &fill_pattern(32, 14, 0.05),
+    );
+    w.insert_filled("blk.1.exp_probs_b.bias", &[4], 0.05);
+    insert_test_moe_block(&mut w, 1, 8, 8, 4, false, 15);
+
+    let mut kv_batched = vec![0.0_f32; 2 * 16 * 6];
+    let mut logits_batched = vec![0.0_f32; 16];
+    let mut ctx_batched =
+        ExecutionContext::new(&[1, 3, 5], 16, &mut logits_batched, &mut kv_batched).unwrap();
+    recipe
+        .prefill_step(&mut ctx_batched, &w)
+        .expect("deepseek2 prefill");
+
+    recipe.mla.q_lora_rank = None;
+    let mut kv_seq = vec![0.0_f32; 2 * 16 * 6];
+    let mut logits_seq = vec![0.0_f32; 16];
+    for (idx, &tok) in [1_u32, 3, 5].iter().enumerate() {
+        let mut ctx_seq = ExecutionContext::new(&[], 16, &mut logits_seq, &mut kv_seq).unwrap();
+        ctx_seq.advance_position(idx).unwrap();
+        ctx_seq.prepare_decode(tok).unwrap();
+        recipe.decode_step(&mut ctx_seq, &w).unwrap();
+    }
+    let max_diff = logits_batched
+        .iter()
+        .zip(logits_seq.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff < 1e-4,
+        "deepseek2 batched vs sequential parity diff={max_diff}"
+    );
+}
+
+#[test]
+fn test_minicpm5_moe_sigmoid_attn_k_rope_depth_scale_and_moe() {
+    let recipe = MiniCPM5MoeRecipe {
+        num_layers: 2,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        leading_dense_block_count: 1,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+        expert_weights_scale: 1.5,
+        expert_weights_norm: true,
+        emb_scale: 1.25,
+        scale_depth: Some(1.4),
+    };
+    let mut w = OwnedWeights::new(true);
+    w.insert_f32("token_embd.weight", &[8, 16], &fill_pattern(128, 1, 0.04));
+    w.insert_filled("output_norm.weight", &[8], 1.0);
+    for l in 0..2 {
+        w.insert_filled(&format!("blk.{l}.attn_norm.weight"), &[8], 1.0);
+        w.insert_filled(&format!("blk.{l}.ffn_norm.weight"), &[8], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_q.weight"),
+            &[8, 8],
+            &fill_pattern(64, 2 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_k.weight"),
+            &[8, 8],
+            &fill_pattern(64, 3 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_v.weight"),
+            &[8, 8],
+            &fill_pattern(64, 4 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_gate.weight"),
+            &[8, 8],
+            &fill_pattern(64, 5 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_k_rope.weight"),
+            &[8, 8],
+            &fill_pattern(64, 6 + l, 0.04),
+        );
+        w.insert_filled(&format!("blk.{l}.k_rope_norm.weight"), &[4], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_output.weight"),
+            &[8, 8],
+            &fill_pattern(64, 7 + l, 0.05),
+        );
+    }
+    insert_test_dense_ffn(&mut w, 0, 8, 12, 8);
+    w.insert_filled("blk.1.exp_probs_b.bias", &[4], 0.02);
+    insert_test_moe_block(&mut w, 1, 8, 8, 4, false, 11);
+
+    let mut kv = vec![0.0_f32; 2 * 16 * 16];
+    let mut logits = vec![0.0_f32; 16];
+    let mut ctx = ExecutionContext::new(&[1, 4], 16, &mut logits, &mut kv).unwrap();
+    recipe.prefill_step(&mut ctx, &w).expect("minicpm5 prefill");
+    ctx.prepare_decode(6).unwrap();
+    recipe.decode_step(&mut ctx, &w).expect("minicpm5 decode");
+    assert_eq!(ctx.position(), 3);
+    assert!(logits.iter().all(|v| v.is_finite()) && logits.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[test]
+fn test_flint_swa_nope_rope_q_lora_sinks_post_norms_and_situ() {
+    let recipe = FlintRecipe {
+        num_layers: 2,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        leading_dense_block_count: 1,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+        expert_weights_scale: 1.0,
+        expert_weights_norm: true,
+        expert_gating_sigmoid: false,
+        sliding_window: 2,
+        sliding_window_pattern: vec![true, false],
+        rope_pattern: vec![false, true],
+        q_lora_rank: Some(4),
+        situ_beta: 2.0,
+        situ_linear_beta: 2.0,
+    };
+    let mut w = OwnedWeights::new(true);
+    w.insert_f32("token_embd.weight", &[8, 16], &fill_pattern(128, 1, 0.04));
+    w.insert_filled("output_norm.weight", &[8], 1.0);
+    for l in 0..2 {
+        w.insert_filled(&format!("blk.{l}.attn_norm.weight"), &[8], 1.0);
+        w.insert_filled(&format!("blk.{l}.post_attention_norm.weight"), &[8], 1.0);
+        w.insert_filled(&format!("blk.{l}.ffn_norm.weight"), &[8], 1.0);
+        w.insert_filled(&format!("blk.{l}.post_mlp_norm.weight"), &[8], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_q_a.weight"),
+            &[8, 4],
+            &fill_pattern(32, 2 + l, 0.05),
+        );
+        w.insert_filled(&format!("blk.{l}.attn_q_a_norm.weight"), &[4], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.attn_q_b.weight"),
+            &[4, 8],
+            &fill_pattern(32, 3 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_k.weight"),
+            &[8, 8],
+            &fill_pattern(64, 4 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_v.weight"),
+            &[8, 8],
+            &fill_pattern(64, 5 + l, 0.05),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.attn_output.weight"),
+            &[8, 8],
+            &fill_pattern(64, 6 + l, 0.05),
+        );
+        w.insert_filled(&format!("blk.{l}.attn_q_norm.weight"), &[4], 1.0);
+        w.insert_filled(&format!("blk.{l}.attn_k_norm.weight"), &[4], 1.0);
+        w.insert_f32(&format!("blk.{l}.attn_sinks.weight"), &[2], &[0.5, -0.5]);
+    }
+    insert_test_dense_ffn(&mut w, 0, 8, 12, 8);
+    insert_test_moe_block(&mut w, 1, 8, 8, 4, false, 11);
+
+    let mut kv = vec![0.0_f32; 2 * 16 * 16];
+    let mut logits = vec![0.0_f32; 16];
+    let mut ctx = ExecutionContext::new(&[1, 2, 3, 4], 16, &mut logits, &mut kv).unwrap();
+    recipe.prefill_step(&mut ctx, &w).expect("flint prefill");
+    ctx.prepare_decode(5).unwrap();
+    recipe.decode_step(&mut ctx, &w).expect("flint decode");
+    assert_eq!(ctx.position(), 5);
+    assert!(logits.iter().all(|v| v.is_finite()) && logits.iter().any(|v| v.abs() > 1e-6));
+}
+
+fn build_qwen4exp_test_weights() -> OwnedWeights {
+    let mut w = OwnedWeights::new(true);
+    let hc_dim = 16usize;
+    w.insert_f32("token_embd.weight", &[8, 16], &fill_pattern(128, 1, 0.04));
+    w.insert_f32(
+        "per_layer_token_embd.weight",
+        &[4, 16],
+        &fill_pattern(64, 2, 0.04),
+    );
+    w.insert_filled("output_hc_norm.weight", &[8, 2], 1.0);
+    w.insert_f32(
+        "output_hc_down.weight",
+        &[hc_dim, 4],
+        &fill_pattern(64, 3, 0.04),
+    );
+    w.insert_f32(
+        "output_hc_up.weight",
+        &[4, hc_dim],
+        &fill_pattern(64, 4, 0.04),
+    );
+
+    for l in 0..3 {
+        w.insert_filled(&format!("blk.{l}.hc_attn_norm.weight"), &[8, 2], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.hc_attn_down_inject.weight"),
+            &[hc_dim, 6],
+            &fill_pattern(96, 5 + l, 0.04),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.hc_attn_up.weight"),
+            &[4, hc_dim],
+            &fill_pattern(64, 7 + l, 0.04),
+        );
+        w.insert_filled(&format!("blk.{l}.hc_ffn_norm.weight"), &[8, 2], 1.0);
+        w.insert_f32(
+            &format!("blk.{l}.hc_ffn_down.weight"),
+            &[hc_dim, 4],
+            &fill_pattern(64, 9 + l, 0.04),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.hc_ffn_up.weight"),
+            &[4, hc_dim],
+            &fill_pattern(64, 11 + l, 0.04),
+        );
+        w.insert_f32(
+            &format!("blk.{l}.hc_ffn_inject.weight"),
+            &[hc_dim, 2],
+            &fill_pattern(32, 13 + l, 0.04),
+        );
+
+        if l == 0 {
+            w.insert_f32(
+                "blk.0.ple_key.weight",
+                &[8, hc_dim],
+                &fill_pattern(128, 15, 0.04),
+            );
+            w.insert_f32(
+                "blk.0.ple_value.weight",
+                &[8, 8],
+                &fill_pattern(64, 16, 0.04),
+            );
+            w.insert_filled("blk.0.ple_norm_key.weight", &[8, 2], 1.0);
+            w.insert_filled("blk.0.ple_norm_query.weight", &[8, 2], 1.0);
+            w.insert_filled("blk.0.ple_norm_conv.weight", &[8, 2], 1.0);
+            w.insert_filled("blk.0.ple_conv1d.weight", &[2, 1, hc_dim], 0.15);
+        }
+
+        insert_test_moe_block(&mut w, l, 8, 8, 4, true, 20 + l * 4);
+    }
+    insert_qwen4exp_attn_and_ssm(&mut w);
+    w
+}
+
+fn insert_qwen4exp_attn_and_ssm(w: &mut OwnedWeights) {
+    w.insert_f32(
+        "blk.0.attn_qkv_gate.weight",
+        &[8, 24],
+        &fill_pattern(192, 30, 0.03),
+    );
+    w.insert_filled("blk.0.ssm_conv1d.weight", &[2, 16], 0.15);
+    w.insert_f32("blk.0.ssm_ba.weight", &[8, 4], &fill_pattern(32, 31, 0.04));
+    w.insert_filled("blk.0.ssm_dt.bias", &[2], 0.1);
+    w.insert_filled("blk.0.ssm_a", &[2], -0.2);
+    w.insert_filled("blk.0.ssm_norm.weight", &[4], 1.0);
+    w.insert_f32("blk.0.ssm_out.weight", &[8, 8], &fill_pattern(64, 32, 0.04));
+
+    w.insert_f32(
+        "blk.1.attn_q.weight",
+        &[8, 16],
+        &fill_pattern(128, 33, 0.04),
+    );
+    w.insert_f32("blk.1.attn_k.weight", &[8, 8], &fill_pattern(64, 34, 0.04));
+    w.insert_f32("blk.1.attn_v.weight", &[8, 8], &fill_pattern(64, 35, 0.04));
+    w.insert_filled("blk.1.attn_q_norm.weight", &[4], 1.0);
+    w.insert_filled("blk.1.attn_k_norm.weight", &[4], 1.0);
+    w.insert_f32(
+        "blk.1.index_q_proj.weight",
+        &[8, 8],
+        &fill_pattern(64, 36, 0.04),
+    );
+    w.insert_f32(
+        "blk.1.index_k_proj.weight",
+        &[8, 4],
+        &fill_pattern(32, 37, 0.04),
+    );
+    w.insert_filled("blk.1.index_q_norm.weight", &[4], 1.0);
+    w.insert_filled("blk.1.index_k_norm.weight", &[4], 1.0);
+    w.insert_f32(
+        "blk.1.attn_output.weight",
+        &[8, 8],
+        &fill_pattern(64, 38, 0.04),
+    );
+
+    w.insert_f32(
+        "blk.2.attn_q.weight",
+        &[8, 16],
+        &fill_pattern(128, 39, 0.04),
+    );
+    w.insert_filled("blk.2.attn_q_norm.weight", &[4], 1.0);
+    w.insert_f32(
+        "blk.2.attn_output.weight",
+        &[8, 8],
+        &fill_pattern(64, 40, 0.04),
+    );
+}
+
+#[test]
+fn test_qwen4exp_hc_deltanet_qsa_kv_sharing_ple_and_moe() {
+    let recipe = Qwen4ExpRecipe {
+        num_layers: 3,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        full_attention_interval: 2,
+        hc_mult: 2,
+        hc_low_rank: 4,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+        expert_weights_scale: 1.0,
+        expert_weights_norm: true,
+        kv_layer_idx: vec![0, 1, 1],
+        indexer_n_head: 2,
+        indexer_head_size: 4,
+        indexer_top_k: 2,
+        indexer_kpool: 1,
+        ple_head_dim: 4,
+        ple_n_heads: 2,
+        ple_conv_kernel: 2,
+        ple_ngram_size: 2,
+        ple_layer_multipliers: vec![131, 257],
+        ple_head_offsets: vec![0, 8],
+        ple_head_vocab_sizes: vec![8, 8],
+        eos_token_id: 15,
+    };
+    let w = build_qwen4exp_test_weights();
+
+    let mut kv = vec![0.0_f32; 3 * 256];
+    let mut logits = vec![0.0_f32; 16];
+    let mut ctx = ExecutionContext::new(&[1, 2, 3], 16, &mut logits, &mut kv).unwrap();
+    recipe.prefill_step(&mut ctx, &w).expect("qwen4exp prefill");
+    ctx.prepare_decode(4).unwrap();
+    recipe.decode_step(&mut ctx, &w).expect("qwen4exp decode");
+    assert_eq!(ctx.position(), 4);
+    assert!(logits.iter().all(|v| v.is_finite()) && logits.iter().any(|v| v.abs() > 1e-6));
+}
+
+#[cfg(feature = "with-kernels")]
+#[test]
+fn test_iq_quant_admission_across_all_recipes() {
+    let recipes: [&dyn ArchRecipe; 10] = [
+        &Qwen2Recipe::new(),
+        &Qwen3Recipe::new(),
+        &Qwen3MoeRecipe::new(),
+        &Qwen35Recipe::new(),
+        &Qwen35MoeRecipe::new(),
+        &DeepSeek2Recipe::new(),
+        &MiniCPM5MoeRecipe::new(),
+        &FlintRecipe::new(),
+        &Qwen4ExpRecipe::new(),
+        &QwenEmbeddingRecipe::new(),
+    ];
+    let iq_variants = [
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ1_S,
+        QuantType::IQ1_M,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
+    ];
+    for recipe in recipes {
+        for q in iq_variants {
+            assert!(
+                recipe.supports_quant(q),
+                "recipe {} must support {q:?}",
+                recipe.architecture_id()
+            );
+        }
+        assert!(
+            !recipe.supports_quant(QuantType::TQ1_0),
+            "recipe {} must reject TQ1_0",
+            recipe.architecture_id()
+        );
+    }
+
+    // End-to-end IQ4_XS parallel matvec test (1 row x 256 cols = 136 bytes)
+    let iq4xs_bytes = vec![0_u8; 136];
+    let view = TensorView::from_bytes("iq4_xs_proj", QuantType::IQ4_XS, &[256, 1], 0, &iq4xs_bytes)
+        .unwrap();
+    let input = [1.0_f32; 256];
+    let mut out = [0.0_f32; 1];
+    matvec_any(&mut out, &view, &input).expect("IQ4_XS matvec succeeds");
+    assert!(out[0].is_finite());
+}
+
+#[test]
+fn test_qwen35_and_qwen4exp_mtp_layer_with_attn_norm_skipped() {
+    let mut w35 = build_qwen35_gguf_style_weights(16, 24, 16, true, false);
+    w35.insert_filled("blk.2.attn_norm.weight", &[16], 1.0);
+    let recipe35 = Qwen35Recipe {
+        num_layers: 3,
+        hidden_dim: 16,
+        ffn_dim: 24,
+        n_heads_q: 4,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 1_000_000.0,
+        full_attention_interval: 2,
+    };
+    let mut kv35 = vec![0.0_f32; 3 * 16 * 16];
+    let mut logits35 = vec![0.0_f32; 16];
+    let mut ctx35 = ExecutionContext::new(&[1, 2], 16, &mut logits35, &mut kv35).unwrap();
+    recipe35
+        .prefill_step(&mut ctx35, &w35)
+        .expect("qwen35 prefill skips MTP layer with attn_norm");
+    ctx35.prepare_decode(3).unwrap();
+    recipe35
+        .decode_step(&mut ctx35, &w35)
+        .expect("qwen35 decode skips MTP layer with attn_norm");
+    assert!(logits35.iter().all(|v| v.is_finite()));
+
+    let mut w4 = build_qwen4exp_test_weights();
+    w4.insert_filled("blk.3.hc_attn_norm.weight", &[16], 1.0);
+    w4.insert_filled("blk.3.nextn.eh_proj.weight", &[16, 8], 0.01);
+    let recipe4 = Qwen4ExpRecipe {
+        num_layers: 4,
+        hidden_dim: 8,
+        ffn_dim: 12,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        full_attention_interval: 2,
+        hc_mult: 2,
+        hc_low_rank: 4,
+        num_experts: 4,
+        num_experts_per_tok: 2,
+        num_shared_experts: 1,
+        expert_ffn_dim: 8,
+        expert_weights_scale: 1.0,
+        expert_weights_norm: true,
+        kv_layer_idx: vec![0, 1, 1, 1],
+        indexer_n_head: 2,
+        indexer_head_size: 4,
+        indexer_top_k: 2,
+        indexer_kpool: 1,
+        ple_head_dim: 4,
+        ple_n_heads: 2,
+        ple_conv_kernel: 2,
+        ple_ngram_size: 2,
+        ple_layer_multipliers: vec![131, 257],
+        ple_head_offsets: vec![0, 8],
+        ple_head_vocab_sizes: vec![8, 8],
+        eos_token_id: 15,
+    };
+    let mut kv4 = vec![0.0_f32; 4 * 256];
+    let mut logits4 = vec![0.0_f32; 16];
+    let mut ctx4 = ExecutionContext::new(&[1, 2], 16, &mut logits4, &mut kv4).unwrap();
+    recipe4
+        .prefill_step(&mut ctx4, &w4)
+        .expect("qwen4exp prefill skips MTP layer with hc_attn_norm");
+    ctx4.prepare_decode(3).unwrap();
+    recipe4
+        .decode_step(&mut ctx4, &w4)
+        .expect("qwen4exp decode skips MTP layer with hc_attn_norm");
+    assert!(logits4.iter().all(|v| v.is_finite()));
+}

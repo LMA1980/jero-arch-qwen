@@ -15,10 +15,13 @@ mod cache;
 pub mod common;
 pub mod deepseek2_mla;
 pub mod embedding;
+pub mod flint;
 mod kernels_compat;
+pub mod minicpm5_moe;
 pub mod qwen2;
 pub mod qwen35;
 pub mod qwen3_moe;
+pub mod qwen4exp;
 
 #[cfg(test)]
 mod tests;
@@ -33,8 +36,11 @@ pub use deepseek2_mla::{
     DeepSeek2MlaConfig, DeepSeek2MlaRecipe, DeepSeek2Recipe, run_mla_absorbed_attention,
 };
 pub use embedding::QwenEmbeddingRecipe;
+pub use flint::FlintRecipe;
+pub use minicpm5_moe::MiniCPM5MoeRecipe;
 pub use qwen2::{Qwen2Recipe, Qwen3Recipe, QwenRecipe};
 pub use qwen3_moe::{Qwen3MoeRecipe, dispatch_qwen3_moe_ffn};
+pub use qwen4exp::Qwen4ExpRecipe;
 pub use qwen35::{Qwen35MoeRecipe, Qwen35Recipe};
 
 /// Canonical crate identifier for this architecture recipe package.
