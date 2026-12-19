@@ -14,8 +14,7 @@ use crate::common::{
     matmul_prequant_any, matvec_prequant_any, project_lm_head_prequant, read_required_1d_f32,
     resolve_tensor, run_batched_dense_attention_layer, run_batched_dense_swiglu_layer,
     run_dense_attention_sublayer_cached, select_top_k_experts, sigmoid_f32, situ_activation,
-    validate_model_quant_and_adr023, validate_model_weights_adr023, validate_prefill_bounds,
-    with_qwen_decode_scratch,
+    validate_model_quant_and_adr023, validate_prefill_bounds, with_qwen_decode_scratch,
 };
 use crate::kernels_compat::{PreQuantBuffers, rmsnorm, swiglu};
 use crate::qwen2::Qwen3Recipe;
@@ -421,7 +420,6 @@ fn execute_qwen3_moe_prefill(
     ctx: &mut ExecutionContext<'_>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    validate_model_weights_adr023("qwen3moe", weights)?;
     validate_qwen3_moe_spec(recipe)?;
 
     let attn = recipe.base.attn_spec();
@@ -503,7 +501,6 @@ fn execute_qwen3_moe_decode(
     ctx: &mut ExecutionContext<'_>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    validate_model_weights_adr023("qwen3moe", weights)?;
     validate_qwen3_moe_spec(recipe)?;
 
     let tok = ctx

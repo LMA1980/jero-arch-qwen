@@ -13,8 +13,7 @@ use crate::cache::{QwenCacheSpec, QwenModelCache, get_or_build_model_cache};
 use crate::common::{
     PrefillInput, QwenBatchScratch, bounds_err, embed_prefill_chunk, ensure_all_finite,
     even_head_dim, is_supported_quant, run_batched_dense_attention_layer,
-    run_batched_dense_swiglu_layer, validate_model_quant_and_adr023, validate_model_weights_adr023,
-    validate_prefill_bounds,
+    run_batched_dense_swiglu_layer, validate_model_quant_and_adr023, validate_prefill_bounds,
 };
 use crate::kernels_compat::{pool_and_l2_normalize, rmsnorm};
 use crate::qwen2::Qwen3Recipe;
@@ -252,7 +251,6 @@ impl ArchRecipe for QwenEmbeddingRecipe {
         weights: &dyn ModelWeights,
     ) -> Result<(), K3Error> {
         self.validate_recipe_config()?;
-        validate_model_weights_adr023("qwen3", weights)?;
 
         let hidden_dim = self.base.hidden_dim;
         let eps = self.base.rms_eps;

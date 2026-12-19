@@ -2486,7 +2486,6 @@ pub(crate) fn execute_standard_dense_prefill(
     ctx: &mut ExecutionContext<'_>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    validate_model_weights_adr023(arch, weights)?;
     validate_dense_spec(arch, num_layers, attn)?;
 
     let hidden_dim = attn.hidden_dim;
@@ -2570,7 +2569,6 @@ pub(crate) fn execute_standard_dense_decode(
     ctx: &mut ExecutionContext<'_>,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
-    validate_model_weights_adr023(arch, weights)?;
     validate_dense_spec(arch, num_layers, attn)?;
 
     let tok = ctx
