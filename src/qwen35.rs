@@ -1,7 +1,6 @@
 //! `Qwen3.5` (`qwen35`) and `Qwen3.5 MoE` (`qwen35moe`) hybrid 3:1 `Gated-DeltaNet` linear
 //! attention + full `QK-norm` `GQA` recipes.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType, TensorView};
@@ -137,11 +136,13 @@ pub(crate) enum DeltaNetZGate {
     Sigmoid,
 }
 
-type FallbackDeltaNetMap = HashMap<(usize, usize), Vec<f32>>;
+const MAX_FALLBACK_DELTANET_ENTRIES: usize = 256;
+type FallbackDeltaNetKey = (usize, usize, usize);
+type FallbackDeltaNetLru = std::collections::VecDeque<(FallbackDeltaNetKey, Vec<f32>)>;
 
-fn fallback_deltanet_store() -> &'static Mutex<FallbackDeltaNetMap> {
-    static STORE: OnceLock<Mutex<FallbackDeltaNetMap>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+fn fallback_deltanet_store() -> &'static Mutex<FallbackDeltaNetLru> {
+    static STORE: OnceLock<Mutex<FallbackDeltaNetLru>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
 }
 
 fn sigmoid_clamp(x: f32) -> f32 {
@@ -495,7 +496,15 @@ fn infer_gguf_deltanet_geom(
     let hidden_dim = spec.hidden_dim;
     let n_v_heads = dn.ssm_a.len().max(1);
     let value_dim = ssm_out.num_elements() / hidden_dim.max(1);
-    let head_v_dim = (value_dim / n_v_heads).max(1);
+    if value_dim < n_v_heads || value_dim % n_v_heads != 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "qwen35".to_owned(),
+            reason: format!(
+                "invalid DeltaNet value_dim={value_dim} for n_v_heads={n_v_heads} (must be divisible and >= n_v_heads)"
+            ),
+        });
+    }
+    let head_v_dim = value_dim / n_v_heads;
     let (d_conv, conv_dim) = if let Some(conv) = &dn.ssm_conv1d {
         let k = dn.ssm_conv1d_shape[0].min(dn.ssm_conv1d_shape[1]).max(1);
         (k, conv.len() / k)
@@ -596,6 +605,16 @@ fn project_gguf_deltanet_inputs(
         let ssm_in = weights.tensor(ssm_in_name)?;
         ensure_quant_supported(arch, &ssm_in)?;
         let out_dim = ssm_in.num_elements() / hidden_dim;
+        let min_out = geom.conv_dim.saturating_add(geom.value_dim);
+        if out_dim < min_out {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: ssm_in_name.clone(),
+                offset: 0,
+                byte_len: min_out,
+                buffer_len: out_dim,
+                reason: format!("ssm_in out_dim={out_dim} < conv_dim+value_dim ({min_out})"),
+            });
+        }
         let mut combined = vec![0.0_f32; m * out_dim];
         matmul_prequant_any(&mut combined, &ssm_in, norm_chunk, prequant, m)?;
         let has_ba = out_dim >= geom.conv_dim + geom.value_dim + 2 * geom.n_v_heads;
@@ -863,32 +882,39 @@ pub(crate) fn run_gguf_deltanet_batch(
 }
 
 fn take_fallback_deltanet_buf(
-    fallback_key: (usize, usize),
+    fallback_key: FallbackDeltaNetKey,
     total_needed: usize,
     start_pos: usize,
 ) -> Vec<f32> {
     if let Ok(mut guard) = fallback_deltanet_store().lock() {
-        let entry = guard
-            .entry(fallback_key)
-            .or_insert_with(|| vec![0.0_f32; total_needed]);
+        let mut entry = if let Some(pos) = guard.iter().position(|(k, _)| *k == fallback_key) {
+            guard
+                .remove(pos)
+                .map_or_else(|| vec![0.0_f32; total_needed], |(_, v)| v)
+        } else {
+            vec![0.0_f32; total_needed]
+        };
         if entry.len() != total_needed {
             entry.resize(total_needed, 0.0);
         }
         if start_pos == 0 {
             entry.fill(0.0);
         }
-        std::mem::take(entry)
+        entry
     } else {
         vec![0.0_f32; total_needed]
     }
 }
 
-fn store_fallback_deltanet_buf(fallback_key: (usize, usize), owned_fallback: Vec<f32>) {
+fn store_fallback_deltanet_buf(fallback_key: FallbackDeltaNetKey, owned_fallback: Vec<f32>) {
     if let Ok(mut guard) = fallback_deltanet_store().lock() {
-        if guard.len() >= 64 {
-            guard.clear();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == fallback_key) {
+            guard.remove(pos);
         }
-        guard.insert(fallback_key, owned_fallback);
+        while guard.len() >= MAX_FALLBACK_DELTANET_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back((fallback_key, owned_fallback));
     }
 }
 
@@ -950,7 +976,7 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
             &mut bs.head_tmp,
         )?
     } else {
-        let fallback_key = (layer_kv.as_ptr() as usize, layer_kv.len());
+        let fallback_key = (layer_kv.as_ptr() as usize, layer_kv.len(), layer);
         let mut owned_fallback = take_fallback_deltanet_buf(fallback_key, total_needed, start_pos);
         let (state, conv_hist) = owned_fallback[..total_needed].split_at_mut(full_state_len);
         let out = run_deltanet_recurrent_steps(
@@ -1512,6 +1538,13 @@ fn execute_qwen35_decode(
             reason: "decode_step called without a staged decode token".to_owned(),
         })?;
     let pos = ctx.position();
+    if pos >= ctx.n_ctx() {
+        return Err(K3Error::ContextLengthExceeded {
+            requested_tokens: pos + 1,
+            max_context_tokens: ctx.n_ctx(),
+        });
+    }
+    let compute_logits = ctx.compute_logits();
     let cache = get_or_build_model_cache(
         qwen35_cache_spec(arch, base, moe.map(|m| m.num_experts)),
         weights,
@@ -1534,7 +1567,7 @@ fn execute_qwen35_decode(
                 kv_cache,
                 weights,
             )?;
-            if !step_logits.is_empty() {
+            if compute_logits && !step_logits.is_empty() {
                 rmsnorm(
                     &mut bs.norm[..base.hidden_dim],
                     &bs.hidden[..base.hidden_dim],

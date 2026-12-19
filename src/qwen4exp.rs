@@ -2,7 +2,6 @@
 //! full-attention (`KV` layer sharing + optional lightning indexer) + optional `PLE` n-gram
 //! conv + dense/`MoE` execution recipe.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use jero_core::{ArchRecipe, ExecutionContext, K3Error, ModelWeights, QuantType};
@@ -171,6 +170,8 @@ struct Qwen4ExpCacheKey {
     num_layers: usize,
     hidden_dim: usize,
     hc_mult: usize,
+    num_experts: usize,
+    ple_conv_kernel: usize,
 }
 
 #[derive(Debug)]
@@ -203,8 +204,10 @@ struct Qwen4ExpModelCache {
     layers: Vec<Qwen4ExpLayerCache>,
 }
 
+const MAX_QWEN4EXP_STATE_ENTRIES: usize = 32;
 type Qwen4ExpModelCacheList = Vec<(Qwen4ExpCacheKey, Arc<Qwen4ExpModelCache>)>;
-type Qwen4ExpRuntimeState = HashMap<(usize, usize), Vec<f32>>;
+type Qwen4ExpRuntimeState = std::collections::VecDeque<((usize, usize), Vec<f32>)>;
+type Qwen4ExpTokenHistory = std::collections::VecDeque<(usize, Vec<u32>)>;
 type OptionalTensorVec = (Arc<[f32]>, usize);
 
 static QWEN4EXP_MODEL_CACHE: OnceLock<RwLock<Qwen4ExpModelCacheList>> = OnceLock::new();
@@ -214,9 +217,91 @@ fn qwen4exp_cache_store() -> &'static RwLock<Qwen4ExpModelCacheList> {
 }
 
 static PLE_IDX_STORE: OnceLock<Mutex<Qwen4ExpRuntimeState>> = OnceLock::new();
+static PLE_TOK_STORE: OnceLock<Mutex<Qwen4ExpTokenHistory>> = OnceLock::new();
 
 fn runtime_state_store() -> &'static Mutex<Qwen4ExpRuntimeState> {
-    PLE_IDX_STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    PLE_IDX_STORE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn token_history_store() -> &'static Mutex<Qwen4ExpTokenHistory> {
+    PLE_TOK_STORE.get_or_init(|| Mutex::new(std::collections::VecDeque::new()))
+}
+
+fn take_runtime_vec(key: (usize, usize), needed: usize, exact: bool, reset: bool) -> Vec<f32> {
+    if key.0 == 0 {
+        return vec![0.0_f32; needed];
+    }
+    let mut vec = if let Ok(mut guard) = runtime_state_store().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard
+                .remove(pos)
+                .map_or_else(|| vec![0.0_f32; needed], |(_, v)| v)
+        } else {
+            vec![0.0_f32; needed]
+        }
+    } else {
+        vec![0.0_f32; needed]
+    };
+    if exact {
+        if vec.len() != needed {
+            vec.resize(needed, 0.0);
+        }
+    } else if vec.len() < needed {
+        vec.resize(needed, 0.0);
+    }
+    if reset {
+        vec.fill(0.0);
+    }
+    vec
+}
+
+fn store_runtime_vec(key: (usize, usize), vec: Vec<f32>) {
+    if key.0 == 0 {
+        return;
+    }
+    if let Ok(mut guard) = runtime_state_store().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= MAX_QWEN4EXP_STATE_ENTRIES * 8 {
+            guard.pop_front();
+        }
+        guard.push_back((key, vec));
+    }
+}
+
+fn update_token_history(kv_ptr_key: usize, start_pos: usize, tokens: &[u32]) -> Vec<u32> {
+    if kv_ptr_key == 0 {
+        return tokens.to_vec();
+    }
+    let mut hist = if let Ok(mut guard) = token_history_store().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == kv_ptr_key) {
+            guard.remove(pos).map_or_else(Vec::new, |(_, v)| v)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if start_pos == 0 {
+        hist.clear();
+    } else if hist.len() > start_pos {
+        hist.truncate(start_pos);
+    } else if hist.len() < start_pos {
+        hist.resize(start_pos, 0);
+    }
+    hist.extend_from_slice(tokens);
+    let snapshot = hist.clone();
+    if let Ok(mut guard) = token_history_store().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == kv_ptr_key) {
+            guard.remove(pos);
+        }
+        while guard.len() >= MAX_QWEN4EXP_STATE_ENTRIES {
+            guard.pop_front();
+        }
+        guard.push_back((kv_ptr_key, hist));
+    }
+    snapshot
 }
 
 fn read_opt_vec(
@@ -374,6 +459,8 @@ fn get_or_build_qwen4exp_cache(
         num_layers: recipe.num_layers,
         hidden_dim: recipe.hidden_dim,
         hc_mult: recipe.hc_mult,
+        num_experts: recipe.num_experts,
+        ple_conv_kernel: recipe.ple_conv_kernel,
     };
     if let Ok(guard) = qwen4exp_cache_store().read()
         && let Some((_, cached)) = guard.iter().find(|(k, _)| *k == key)
@@ -444,8 +531,19 @@ fn grouped_hc_rmsnorm(
             let off = t * hc_dim + c * hidden_dim;
             let w_slice = if norm_w.len() >= hc_dim {
                 &norm_w[c * hidden_dim..(c + 1) * hidden_dim]
-            } else {
+            } else if norm_w.len() >= hidden_dim {
                 &norm_w[..hidden_dim]
+            } else {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "hc_norm".to_owned(),
+                    offset: 0,
+                    byte_len: hidden_dim,
+                    buffer_len: norm_w.len(),
+                    reason: format!(
+                        "grouped HC norm len {} < hidden_dim {hidden_dim}",
+                        norm_w.len()
+                    ),
+                });
             };
             rmsnorm(
                 &mut out[off..off + hidden_dim],
@@ -674,44 +772,31 @@ fn run_ple_dilated_conv(
     let hist_len = kern.saturating_sub(1) * dil;
     let state_elems = hist_len * hc_dim;
     let key = (kv_ptr_key, 10_000 + layer);
-    let mut hist = if let Ok(mut guard) = runtime_state_store().lock() {
-        let entry = guard
-            .entry(key)
-            .or_insert_with(|| vec![0.0_f32; state_elems]);
-        if entry.len() != state_elems {
-            entry.resize(state_elems, 0.0);
-        }
-        if start_pos == 0 {
-            entry.fill(0.0);
-        }
-        std::mem::take(entry)
-    } else {
-        vec![0.0_f32; state_elems]
-    };
-
+    let mut hist = take_runtime_vec(key, state_elems, true, start_pos == 0);
+    let needed_conv_w = hc_dim.saturating_mul(kern);
     let mut conv_out = vec![0.0_f32; m * hc_dim];
-    for t in 0..m {
-        let row = &normalized[t * hc_dim..(t + 1) * hc_dim];
-        for ch in 0..hc_dim {
-            let mut acc = 0.0_f32;
-            for k in 0..kern.saturating_sub(1) {
-                let lag_steps = (kern - 1 - k) * dil;
-                let slot = hist_len - lag_steps;
-                acc += conv_w[ch * kern + k] * hist[slot * hc_dim + ch];
+    if conv_w.len() >= needed_conv_w && kern > 0 {
+        for t in 0..m {
+            let row = &normalized[t * hc_dim..(t + 1) * hc_dim];
+            for ch in 0..hc_dim {
+                let mut acc = 0.0_f32;
+                for k in 0..kern.saturating_sub(1) {
+                    let lag_steps = (kern - 1 - k) * dil;
+                    let slot = hist_len - lag_steps;
+                    acc += conv_w[ch * kern + k] * hist[slot * hc_dim + ch];
+                }
+                acc += conv_w[ch * kern + (kern - 1)] * row[ch];
+                conv_out[t * hc_dim + ch] = silu_scalar(acc);
             }
-            acc += conv_w[ch * kern + (kern - 1)] * row[ch];
-            conv_out[t * hc_dim + ch] = silu_scalar(acc);
-        }
-        if hist_len > 0 {
-            if hist_len > 1 {
-                hist.copy_within(hc_dim..hist_len * hc_dim, 0);
+            if hist_len > 0 {
+                if hist_len > 1 {
+                    hist.copy_within(hc_dim..hist_len * hc_dim, 0);
+                }
+                hist[(hist_len - 1) * hc_dim..hist_len * hc_dim].copy_from_slice(row);
             }
-            hist[(hist_len - 1) * hc_dim..hist_len * hc_dim].copy_from_slice(row);
         }
     }
-    if let Ok(mut guard) = runtime_state_store().lock() {
-        guard.insert(key, hist);
-    }
+    store_runtime_vec(key, hist);
     conv_out
 }
 
@@ -971,18 +1056,7 @@ fn run_qsa_indexed_attention(
 
     let key = (kv_ptr_key, 20_000 + layer);
     let needed = rope_seq * idx_dim;
-    let mut k_hist = if let Ok(mut guard) = runtime_state_store().lock() {
-        let entry = guard.entry(key).or_insert_with(|| vec![0.0_f32; needed]);
-        if entry.len() < needed {
-            entry.resize(needed, 0.0);
-        }
-        if start_pos == 0 {
-            entry.fill(0.0);
-        }
-        std::mem::take(entry)
-    } else {
-        vec![0.0_f32; needed]
-    };
+    let mut k_hist = take_runtime_vec(key, needed, false, start_pos == 0);
     k_hist[start_pos * idx_dim..(start_pos + m) * idx_dim].copy_from_slice(&k_idx);
 
     let head_d_even = even_head_dim(recipe.head_dim);
@@ -1017,9 +1091,7 @@ fn run_qsa_indexed_attention(
         let chosen: Vec<usize> = pos_scores.into_iter().map(|(p, _)| p).collect();
         attend_selected_positions_for_token(recipe, t, &chosen, kv_src_slice, capacity_slots, bs);
     }
-    if let Ok(mut guard) = runtime_state_store().lock() {
-        guard.insert(key, k_hist);
-    }
+    store_runtime_vec(key, k_hist);
     Ok(())
 }
 
@@ -1197,7 +1269,11 @@ fn run_qsa_shared_or_indexed(
             dst[kv_dim..].copy_from_slice(&bs.v[t * kv_dim..(t + 1) * kv_dim]);
         }
     }
-    let kv_ptr = kv_cache.as_ptr() as usize;
+    let kv_ptr = if kv_cache.is_empty() {
+        0
+    } else {
+        kv_cache.as_ptr() as usize
+    };
     let kv_src_slice = &kv_cache[src_kv_layer * layer_stride..(src_kv_layer + 1) * layer_stride];
     if has_indexer {
         return run_qsa_indexed_attention(
@@ -1214,6 +1290,15 @@ fn run_qsa_shared_or_indexed(
     }
     let slot_stride = 2 * kv_dim;
     let capacity_slots = kv_src_slice.len() / slot_stride.max(1);
+    if capacity_slots == 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: slot_stride,
+            buffer_len: kv_src_slice.len(),
+            reason: "qwen4exp QSA KV cache slice has zero slot capacity".to_owned(),
+        });
+    }
     for t in 0..m {
         let abs_pos = start_pos + t;
         let active = (abs_pos + 1).min(capacity_slots);
@@ -1257,8 +1342,7 @@ fn run_qwen4exp_qsa_batch(
         .copied()
         .unwrap_or(layer)
         .min(layer);
-    let shares_kv =
-        src_kv_layer < layer || !weights.contains_tensor(&format!("blk.{layer}.attn_k.weight"));
+    let shares_kv = src_kv_layer < layer;
     let mut gate = project_qsa_q_and_kv(
         recipe,
         layer,
@@ -1560,7 +1644,11 @@ fn run_qwen4exp_layer(
     }
     let hidden_dim = recipe.hidden_dim;
     let hc = recipe.hc_mult;
-    let kv_ptr = kv_cache.as_ptr() as usize;
+    let kv_ptr = if kv_cache.is_empty() {
+        0
+    } else {
+        kv_cache.as_ptr() as usize
+    };
     if let Some(ple) = ple_emb {
         run_qwen4exp_ple_layer(
             recipe,
@@ -1756,6 +1844,19 @@ impl ArchRecipe for Qwen4ExpRecipe {
             && self.ple_n_heads > 0
             && weights.contains_tensor("per_layer_token_embd.weight");
         let (final_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+        let kv_ptr_key = if kv_cache.is_empty() {
+            0
+        } else {
+            kv_cache.as_ptr() as usize
+        };
+        let full_tok_history = if use_ple {
+            let mut seg = Vec::with_capacity(total_new);
+            seg.resize(num_soft, self.eos_token_id);
+            seg.extend_from_slice(&prompt);
+            Some(update_token_history(kv_ptr_key, start_pos, &seg))
+        } else {
+            None
+        };
 
         let mut offset = 0usize;
         while offset < total_new {
@@ -1778,13 +1879,13 @@ impl ArchRecipe for Qwen4ExpRecipe {
                 self.hc_mult,
                 hidden_dim,
             );
-            let ple_emb = if use_ple {
+            let ple_emb = if let Some(ref hist) = full_tok_history {
                 Some(gather_ple_embeddings(
                     self,
                     &cache,
-                    Some(&prompt),
+                    Some(hist),
                     None,
-                    offset.saturating_sub(num_soft),
+                    start_pos + offset,
                     chunk_len,
                     weights,
                 )?)
@@ -1828,6 +1929,13 @@ impl ArchRecipe for Qwen4ExpRecipe {
                 reason: "decode_step called without a staged decode token".to_owned(),
             })?;
         let pos = ctx.position();
+        if pos >= ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: pos + 1,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+        let compute_logits = ctx.compute_logits();
         let hidden_dim = self.hidden_dim;
         let cache = get_or_build_qwen4exp_cache(self, weights)?;
         with_qwen_batch_scratch(self.attn_spec(), 1, |bs| {
@@ -1843,23 +1951,29 @@ impl ArchRecipe for Qwen4ExpRecipe {
                         self.hc_mult,
                         hidden_dim,
                     );
+                    let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
+                    let kv_ptr_key = if kv_cache.is_empty() {
+                        0
+                    } else {
+                        kv_cache.as_ptr() as usize
+                    };
                     let ple_emb = if self.ple_head_dim > 0
                         && self.ple_n_heads > 0
                         && weights.contains_tensor("per_layer_token_embd.weight")
                     {
+                        let hist = update_token_history(kv_ptr_key, pos, &[tok]);
                         Some(gather_ple_embeddings(
                             self,
                             &cache,
-                            None,
+                            Some(&hist),
                             Some(tok),
-                            0,
+                            pos,
                             1,
                             weights,
                         )?)
                     } else {
                         None
                     };
-                    let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
                     run_qwen4exp_chunk(
                         self,
                         pos,
@@ -1872,7 +1986,7 @@ impl ArchRecipe for Qwen4ExpRecipe {
                         kv_cache,
                         weights,
                     )?;
-                    if !step_logits.is_empty() {
+                    if compute_logits && !step_logits.is_empty() {
                         finalize_qwen4exp_head(self, &cache, &res_hc, step_logits, bs, weights)?;
                     }
                     Ok(())

@@ -157,6 +157,7 @@ fn validate_minicpm5_spec(recipe: &MiniCPM5MoeRecipe) -> Result<(), K3Error> {
 fn project_minicpm5_k_rope_and_gate(
     recipe: &MiniCPM5MoeRecipe,
     layer: usize,
+    start_pos: usize,
     m: usize,
     bs: &mut QwenBatchScratch,
     weights: &dyn ModelWeights,
@@ -167,7 +168,8 @@ fn project_minicpm5_k_rope_and_gate(
     let hidden_dim = recipe.hidden_dim;
 
     let k_rope_name = format!("blk.{layer}.attn_k_rope.weight");
-    if weights.contains_tensor(&k_rope_name) {
+    let has_k_rope = weights.contains_tensor(&k_rope_name);
+    if has_k_rope {
         let k_rope_view = resolve_checked_2d(
             weights,
             &k_rope_name,
@@ -176,24 +178,59 @@ fn project_minicpm5_k_rope_and_gate(
             kv_dim,
             "minicpm5_moe",
         )?;
+        let mut k_rope = vec![0.0_f32; m * kv_dim];
         matmul_prequant_any(
-            &mut bs.k[..m * kv_dim],
+            &mut k_rope,
             &k_rope_view,
             &bs.norm[..m * hidden_dim],
             &mut bs.prequant,
             m,
         )?;
-    }
-    let k_rope_norm_name = format!("blk.{layer}.k_rope_norm.weight");
-    if weights.contains_tensor(&k_rope_norm_name) {
-        let norm_w =
-            read_required_1d_f32(weights, &k_rope_norm_name, &[], head_d_even, "minicpm5_moe")?;
-        apply_per_head_rmsnorm_into(
-            &mut bs.k[..m * kv_dim],
+        let k_rope_norm_name = format!("blk.{layer}.k_rope_norm.weight");
+        if weights.contains_tensor(&k_rope_norm_name) {
+            let norm_w =
+                read_required_1d_f32(weights, &k_rope_norm_name, &[], head_d_even, "minicpm5_moe")?;
+            apply_per_head_rmsnorm_into(
+                &mut k_rope,
+                head_d_even,
+                &norm_w,
+                recipe.rms_eps,
+                &mut bs.head_tmp,
+            )?;
+        }
+        let rope_seq = (start_pos + m).max(start_pos + 1);
+        apply_rope_batch(
+            &mut k_rope,
+            recipe.n_heads_kv,
             head_d_even,
-            &norm_w,
-            recipe.rms_eps,
-            &mut bs.head_tmp,
+            start_pos,
+            rope_seq,
+            recipe.rope_theta,
+        )?;
+        for (dst, &src) in bs.k[..m * kv_dim].iter_mut().zip(k_rope.iter()) {
+            *dst += src;
+        }
+    } else {
+        let k_rope_norm_name = format!("blk.{layer}.k_rope_norm.weight");
+        if weights.contains_tensor(&k_rope_norm_name) {
+            let norm_w =
+                read_required_1d_f32(weights, &k_rope_norm_name, &[], head_d_even, "minicpm5_moe")?;
+            apply_per_head_rmsnorm_into(
+                &mut bs.k[..m * kv_dim],
+                head_d_even,
+                &norm_w,
+                recipe.rms_eps,
+                &mut bs.head_tmp,
+            )?;
+        }
+        let rope_seq = (start_pos + m).max(start_pos + 1);
+        apply_rope_batch(
+            &mut bs.k[..m * kv_dim],
+            recipe.n_heads_kv,
+            head_d_even,
+            start_pos,
+            rope_seq,
+            recipe.rope_theta,
         )?;
     }
 
@@ -217,6 +254,7 @@ fn project_minicpm5_k_rope_and_gate(
 fn project_minicpm5_qkv_gate(
     recipe: &MiniCPM5MoeRecipe,
     layer: usize,
+    start_pos: usize,
     m: usize,
     bs: &mut QwenBatchScratch,
     weights: &dyn ModelWeights,
@@ -274,7 +312,7 @@ fn project_minicpm5_qkv_gate(
         m,
     )?;
 
-    project_minicpm5_k_rope_and_gate(recipe, layer, m, bs, weights)
+    project_minicpm5_k_rope_and_gate(recipe, layer, start_pos, m, bs, weights)
 }
 
 #[expect(
@@ -306,19 +344,11 @@ fn run_minicpm5_attn_batch(
         recipe.rms_eps,
     )?;
 
-    let gate = project_minicpm5_qkv_gate(recipe, layer, m, bs, weights)?;
+    let gate = project_minicpm5_qkv_gate(recipe, layer, start_pos, m, bs, weights)?;
     let rope_seq = (start_pos + m).max(start_pos + 1);
     apply_rope_batch(
         &mut bs.q[..m * q_dim],
         recipe.n_heads_q,
-        head_d_even,
-        start_pos,
-        rope_seq,
-        recipe.rope_theta,
-    )?;
-    apply_rope_batch(
-        &mut bs.k[..m * kv_dim],
-        recipe.n_heads_kv,
         head_d_even,
         start_pos,
         rope_seq,
@@ -596,6 +626,13 @@ impl ArchRecipe for MiniCPM5MoeRecipe {
                 reason: "decode_step called without a staged decode token".to_owned(),
             })?;
         let pos = ctx.position();
+        if pos >= ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: pos + 1,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+        let compute_logits = ctx.compute_logits();
         let cache = get_or_build_model_cache(self.cache_spec(), weights)?;
         with_qwen_batch_scratch(self.attn_spec(), 1, |bs| {
             with_moe_scratch(
@@ -606,7 +643,7 @@ impl ArchRecipe for MiniCPM5MoeRecipe {
                     embed_token_into(tok, &mut bs.hidden[..self.hidden_dim], weights)?;
                     let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
                     run_minicpm5_chunk(self, pos, 1, &cache, bs, moe_scratch, kv_cache, weights)?;
-                    if !step_logits.is_empty() {
+                    if compute_logits && !step_logits.is_empty() {
                         rmsnorm(
                             &mut bs.norm[..self.hidden_dim],
                             &bs.hidden[..self.hidden_dim],

@@ -236,6 +236,15 @@ pub(crate) fn compute_rope_cos_sin_table(
     #[cfg(not(feature = "with-kernels"))]
     {
         let _ = theta;
+        if cos_out.len() < inv_freq.len() || sin_out.len() < inv_freq.len() {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "rope_cos_sin".to_owned(),
+                offset: 0,
+                byte_len: inv_freq.len(),
+                buffer_len: cos_out.len().min(sin_out.len()),
+                reason: "RoPE cos/sin output slice shorter than inv_freq".to_owned(),
+            });
+        }
         #[expect(clippy::cast_precision_loss, reason = "position fits cleanly in f32")]
         let pos_f = pos as f32;
         for (i, &freq) in inv_freq.iter().enumerate() {
@@ -271,6 +280,15 @@ pub(crate) fn apply_neox_rope_with_cos_sin(
     {
         let _ = num_heads;
         let half = head_dim / 2;
+        if cos.len() < half || sin.len() < half {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "rope_cos_sin".to_owned(),
+                offset: 0,
+                byte_len: half,
+                buffer_len: cos.len().min(sin.len()),
+                reason: "RoPE cos/sin slice shorter than head_dim / 2".to_owned(),
+            });
+        }
         for head in qk.chunks_exact_mut(head_dim) {
             for pair in 0..half {
                 let c = cos[pair];
@@ -642,7 +660,17 @@ pub(crate) fn dequantize_row(
         let raw = view.as_bytes();
         match view.quant() {
             QuantType::F32 => {
-                let base = row_idx * cols * 4;
+                let base = row_idx.saturating_mul(cols).saturating_mul(4);
+                let needed = base.saturating_add(out.len().saturating_mul(4));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "F32 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 4;
                     *slot =
@@ -651,7 +679,17 @@ pub(crate) fn dequantize_row(
                 Ok(())
             }
             QuantType::F16 => {
-                let base = row_idx * cols * 2;
+                let base = row_idx.saturating_mul(cols).saturating_mul(2);
+                let needed = base.saturating_add(out.len().saturating_mul(2));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "F16 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 2;
                     *slot = f16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
@@ -659,7 +697,17 @@ pub(crate) fn dequantize_row(
                 Ok(())
             }
             QuantType::BF16 => {
-                let base = row_idx * cols * 2;
+                let base = row_idx.saturating_mul(cols).saturating_mul(2);
+                let needed = base.saturating_add(out.len().saturating_mul(2));
+                if raw.len() < needed {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: view.name().to_owned(),
+                        offset: base,
+                        byte_len: needed.saturating_sub(base),
+                        buffer_len: raw.len(),
+                        reason: "BF16 tensor shorter than requested row".to_owned(),
+                    });
+                }
                 for (i, slot) in out.iter_mut().enumerate() {
                     let off = base + i * 2;
                     *slot = bf16_bits_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
@@ -735,6 +783,13 @@ impl PreQuantBuffers {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "with-kernels"),
+        expect(
+            clippy::unused_self,
+            reason = "no-default-features PreQuantBuffers is a zero-sized marker"
+        )
+    )]
     pub(crate) fn begin_batch(&mut self, m: usize, k: usize) {
         #[cfg(feature = "with-kernels")]
         {
@@ -931,7 +986,17 @@ pub(crate) fn dispatch_non_f32_matvec(
         let raw = weights.as_bytes();
         let rows = out.len();
         let cols = input.len();
-        let stride_bytes = cols * 2;
+        let stride_bytes = cols.saturating_mul(2);
+        let needed_bytes = rows.saturating_mul(stride_bytes);
+        if raw.len() < needed_bytes {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: weights.name().to_owned(),
+                offset: 0,
+                byte_len: needed_bytes,
+                buffer_len: raw.len(),
+                reason: "F16/BF16 weight tensor shorter than rows * cols".to_owned(),
+            });
+        }
         let mut chunk_buf = [0.0_f32; 256];
         match weights.quant() {
             QuantType::F16 | QuantType::BF16 => {

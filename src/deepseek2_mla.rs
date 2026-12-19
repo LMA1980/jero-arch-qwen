@@ -708,6 +708,13 @@ impl ArchRecipe for DeepSeek2Recipe {
                 reason: "decode_step called without a staged decode token".to_owned(),
             })?;
         let pos = ctx.position();
+        if pos >= ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: pos + 1,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+        let compute_logits = ctx.compute_logits();
         let cache = get_or_build_model_cache(deepseek2_cache_spec(self), weights)?;
         with_qwen_batch_scratch(deepseek2_scratch_spec(self), 1, |bs| {
             with_moe_scratch(
@@ -727,7 +734,7 @@ impl ArchRecipe for DeepSeek2Recipe {
                         kv_cache,
                         weights,
                     )?;
-                    if !step_logits.is_empty() {
+                    if compute_logits && !step_logits.is_empty() {
                         rmsnorm(
                             &mut bs.norm[..self.hidden_dim],
                             &bs.hidden[..self.hidden_dim],

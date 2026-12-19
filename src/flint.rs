@@ -844,6 +844,13 @@ impl ArchRecipe for FlintRecipe {
                 reason: "decode_step called without a staged decode token".to_owned(),
             })?;
         let pos = ctx.position();
+        if pos >= ctx.n_ctx() {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: pos + 1,
+                max_context_tokens: ctx.n_ctx(),
+            });
+        }
+        let compute_logits = ctx.compute_logits();
         let cache = get_or_build_model_cache(self.cache_spec(), weights)?;
         with_qwen_batch_scratch(self.attn_spec(), 1, |bs| {
             with_moe_scratch(
@@ -854,7 +861,7 @@ impl ArchRecipe for FlintRecipe {
                     embed_token_into(tok, &mut bs.hidden[..self.hidden_dim], weights)?;
                     let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
                     run_flint_chunk(self, pos, 1, &cache, bs, moe_scratch, kv_cache, weights)?;
-                    if !step_logits.is_empty() {
+                    if compute_logits && !step_logits.is_empty() {
                         rmsnorm(
                             &mut bs.norm[..self.hidden_dim],
                             &bs.hidden[..self.hidden_dim],
