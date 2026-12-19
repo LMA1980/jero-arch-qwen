@@ -194,6 +194,8 @@ pub(crate) struct QwenLayerCache {
 
 #[derive(Debug)]
 pub(crate) struct QwenModelCache {
+    pub(crate) token_embd_name: String,
+    pub(crate) lm_head_name: String,
     pub(crate) output_norm: Arc<[f32]>,
     pub(crate) layers: Vec<QwenLayerCache>,
 }
@@ -930,7 +932,24 @@ fn build_model_cache(
     for layer in 0..spec.num_layers {
         layers.push(build_layer_cache(spec, layer, weights)?);
     }
+    let token_embd_name =
+        resolve_tensor(weights, "token_embd.weight", &["model.embed_tokens.weight"])?
+            .name()
+            .to_owned();
+    let lm_head_name = resolve_tensor(
+        weights,
+        "output.weight",
+        &[
+            "lm_head.weight",
+            "token_embd.weight",
+            "model.embed_tokens.weight",
+        ],
+    )?
+    .name()
+    .to_owned();
     Ok(QwenModelCache {
+        token_embd_name,
+        lm_head_name,
         output_norm,
         layers,
     })

@@ -2440,6 +2440,7 @@ fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
     struct CountingWeights<'a> {
         inner: &'a OwnedWeights,
         adr023_calls: AtomicUsize,
+        total_contains_calls: AtomicUsize,
     }
 
     impl ModelWeights for CountingWeights<'_> {
@@ -2450,6 +2451,7 @@ fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
             self.inner.total_weight_bytes()
         }
         fn contains_tensor(&self, name: &str) -> bool {
+            self.total_contains_calls.fetch_add(1, Ordering::Relaxed);
             if matches!(
                 name,
                 "blk.0.attn_q.bias"
@@ -2482,6 +2484,7 @@ fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
     let weights = CountingWeights {
         inner: &inner,
         adr023_calls: AtomicUsize::new(0),
+        total_contains_calls: AtomicUsize::new(0),
     };
     let mut kv = vec![0.0_f32; 2 * 64 * 4];
     let mut logits = vec![0.0_f32; 16];
@@ -2490,6 +2493,7 @@ fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
         .prefill_step(&mut ctx, &weights)
         .expect("cold prefill builds cache and validates ADR-023");
     let cold_calls = weights.adr023_calls.swap(0, Ordering::Relaxed);
+    let _ = weights.total_contains_calls.swap(0, Ordering::Relaxed);
     assert!(
         cold_calls > 0,
         "cold prefill should run ADR-023 validation once on cache miss"
@@ -2500,9 +2504,14 @@ fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
         .decode_step(&mut ctx, &weights)
         .expect("warm decode step succeeds");
     let warm_calls = weights.adr023_calls.load(Ordering::Relaxed);
+    let warm_total = weights.total_contains_calls.load(Ordering::Relaxed);
     assert_eq!(
         warm_calls, 0,
         "warm decode must not re-run ADR-023 validation scan"
+    );
+    assert!(
+        warm_total <= 4,
+        "warm decode should only probe cache key anchors, got {warm_total} contains_tensor calls"
     );
     assert!(logits.iter().all(|v| v.is_finite()));
 }

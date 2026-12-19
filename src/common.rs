@@ -201,7 +201,11 @@ pub(crate) fn read_required_1d_f32(
             format!("expected non-zero 1D length for '{primary}'"),
         ));
     }
-    let view = resolve_tensor(weights, primary, aliases)?;
+    let view = if aliases.is_empty() {
+        weights.tensor(primary)?
+    } else {
+        resolve_tensor(weights, primary, aliases)?
+    };
     let shape = view.shape();
     let valid_1d =
         shape == [expected_len] || shape == [1, expected_len] || shape == [expected_len, 1];
@@ -236,7 +240,11 @@ pub(crate) fn read_required_matrix_f32(
             format!("expected non-zero matrix length for '{primary}'"),
         ));
     }
-    let view = resolve_tensor(weights, primary, aliases)?;
+    let view = if aliases.is_empty() {
+        weights.tensor(primary)?
+    } else {
+        resolve_tensor(weights, primary, aliases)?
+    };
     ensure_quant_supported(architecture, &view)?;
     if view.num_elements() != expected_len {
         return Err(bounds_err(
@@ -558,7 +566,11 @@ pub(crate) fn project_required(
     out_len: usize,
     architecture: &str,
 ) -> Result<Vec<f32>, K3Error> {
-    let view = resolve_tensor(weights, primary, aliases)?;
+    let view = if aliases.is_empty() {
+        weights.tensor(primary)?
+    } else {
+        resolve_tensor(weights, primary, aliases)?
+    };
     ensure_quant_supported(architecture, &view)?;
     let mut out = vec![0.0_f32; out_len];
     matvec_any(&mut out, &view, input)?;
@@ -812,6 +824,60 @@ fn apply_per_head_standard_rmsnorm(
     apply_per_head_rmsnorm_into(heads, head_dim, weight, eps, &mut tmp)
 }
 
+pub(crate) fn embed_token_named_into(
+    token_id: u32,
+    embd_name: &str,
+    hidden: &mut [f32],
+    weights: &dyn ModelWeights,
+) -> Result<(), K3Error> {
+    let hidden_dim = hidden.len();
+    if hidden_dim == 0 {
+        return Err(bounds_err(
+            embd_name,
+            0,
+            0,
+            0,
+            "hidden_dim must be greater than zero",
+        ));
+    }
+    let embd = weights.tensor(embd_name)?;
+    ensure_quant_supported("qwen", &embd)?;
+
+    let total_elems = embd.num_elements();
+    if total_elems == 0 || total_elems % hidden_dim != 0 {
+        return Err(bounds_err(
+            embd.name(),
+            embd.offset(),
+            embd.byte_len(),
+            embd.as_bytes().len(),
+            format!(
+                "embedding elements ({total_elems}) is not a positive multiple of hidden_dim ({hidden_dim})"
+            ),
+        ));
+    }
+    let row_count = total_elems / hidden_dim;
+    let token_idx = usize::try_from(token_id).map_err(|_| {
+        bounds_err(
+            embd.name(),
+            0,
+            embd.byte_len(),
+            embd.as_bytes().len(),
+            format!("token_id {token_id} exceeds usize range"),
+        )
+    })?;
+    if token_idx >= row_count {
+        return Err(bounds_err(
+            embd.name(),
+            token_idx,
+            hidden_dim.saturating_mul(size_of::<f32>()),
+            embd.as_bytes().len(),
+            format!("token_id {token_id} out of bounds for embedding vocab rows {row_count}"),
+        ));
+    }
+    dequantize_row(&embd, token_idx, hidden)?;
+    ensure_all_finite(embd.name(), hidden)
+}
+
 pub(crate) fn embed_token_into(
     token_id: u32,
     hidden: &mut [f32],
@@ -931,6 +997,64 @@ fn slice_and_matvec_lm_head(
     let sub_view =
         TensorView::from_bytes(view.name(), view.quant(), &sliced_shape, 0, view.as_bytes())?;
     matvec_prequant_any(logits, &sub_view, normed_final, prequant)
+}
+
+pub(crate) fn project_lm_head_named_prequant(
+    weights: &dyn ModelWeights,
+    lm_head_name: &str,
+    normed_final: &[f32],
+    logits: &mut [f32],
+    prequant: &mut PreQuantBuffers,
+) -> Result<(), K3Error> {
+    if logits.is_empty() {
+        return Ok(());
+    }
+    let hidden_dim = normed_final.len();
+    if hidden_dim == 0 {
+        return Err(bounds_err(
+            lm_head_name,
+            0,
+            0,
+            0,
+            "normed_final hidden slice cannot be empty",
+        ));
+    }
+
+    let view = weights.tensor(lm_head_name)?;
+    ensure_quant_supported("qwen", &view)?;
+
+    let shape = view.shape();
+    if shape.len() != 2 {
+        return Err(bounds_err(
+            view.name(),
+            view.offset(),
+            view.byte_len(),
+            view.as_bytes().len(),
+            format!(
+                "LM head tensor '{}' must be 2D, got shape {shape:?}",
+                view.name()
+            ),
+        ));
+    }
+
+    prequant.begin_batch(1, hidden_dim);
+    if shape[0] == hidden_dim && shape[1] > 0 {
+        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[1], true, prequant);
+    }
+    if shape[1] == hidden_dim && shape[0] > 0 {
+        return slice_and_matvec_lm_head(&view, logits, normed_final, shape[0], false, prequant);
+    }
+
+    Err(bounds_err(
+        view.name(),
+        view.offset(),
+        view.byte_len(),
+        view.as_bytes().len(),
+        format!(
+            "LM head tensor '{}' shape {shape:?} incompatible with hidden_dim={hidden_dim}",
+            view.name()
+        ),
+    ))
 }
 
 pub(crate) fn project_lm_head_prequant(
@@ -1489,7 +1613,11 @@ pub(crate) fn resolve_checked_2d<'w>(
     out_dim: usize,
     arch: &str,
 ) -> Result<TensorView<'w>, K3Error> {
-    let view = resolve_tensor(weights, primary, aliases)?;
+    let view = if aliases.is_empty() {
+        weights.tensor(primary)?
+    } else {
+        resolve_tensor(weights, primary, aliases)?
+    };
     ensure_quant_supported(arch, &view)?;
     validate_matvec_dimensions(&view, out_dim, in_dim)?;
     Ok(view)
@@ -2391,7 +2519,13 @@ fn run_dense_single_token_cached(run: DenseTokenRun<'_, '_>) -> Result<(), K3Err
             &cache.output_norm,
             attn.rms_eps,
         )?;
-        project_lm_head_prequant(weights, &scratch.norm_hidden, logits, &mut scratch.prequant)?;
+        project_lm_head_named_prequant(
+            weights,
+            &cache.lm_head_name,
+            &scratch.norm_hidden,
+            logits,
+            &mut scratch.prequant,
+        )?;
     }
     Ok(())
 }
@@ -2600,7 +2734,7 @@ pub(crate) fn execute_standard_dense_decode(
 
     let (step_logits, kv_cache, _) = ctx.buffers_and_scratch_mut();
     with_qwen_decode_scratch(attn, |scratch| {
-        embed_token_into(tok, &mut scratch.hidden, weights)?;
+        embed_token_named_into(tok, &cache.token_embd_name, &mut scratch.hidden, weights)?;
         run_dense_single_token_cached(DenseTokenRun {
             arch,
             num_layers,
