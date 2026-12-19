@@ -7,6 +7,7 @@ use jero_core::{K3Error, ModelWeights, TensorView};
 
 use crate::common::{
     even_head_dim, read_required_1d_f32, read_required_matrix_f32, resolve_tensor,
+    validate_model_weights_adr023,
 };
 use crate::deepseek2_mla::DeepSeek2MlaConfig;
 
@@ -917,6 +918,7 @@ fn build_model_cache(
     spec: QwenCacheSpec,
     weights: &dyn ModelWeights,
 ) -> Result<QwenModelCache, K3Error> {
+    validate_model_weights_adr023(spec.arch, weights)?;
     let output_norm = Arc::from(read_required_1d_f32(
         weights,
         "output_norm.weight",

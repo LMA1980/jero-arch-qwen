@@ -2432,3 +2432,77 @@ fn test_qwen35_and_qwen4exp_mtp_layer_with_attn_norm_skipped() {
         .expect("qwen4exp decode skips MTP layer with hc_attn_norm");
     assert!(logits4.iter().all(|v| v.is_finite()));
 }
+
+#[test]
+fn qwen3_warm_cache_decode_skips_per_token_adr023_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingWeights<'a> {
+        inner: &'a OwnedWeights,
+        adr023_calls: AtomicUsize,
+    }
+
+    impl ModelWeights for CountingWeights<'_> {
+        fn tensor_count(&self) -> usize {
+            self.inner.tensor_count()
+        }
+        fn total_weight_bytes(&self) -> usize {
+            self.inner.total_weight_bytes()
+        }
+        fn contains_tensor(&self, name: &str) -> bool {
+            if matches!(
+                name,
+                "blk.0.attn_q.bias"
+                    | "blk.0.attn_k.bias"
+                    | "blk.0.attn_v.bias"
+                    | "blk.0.attn_q_norm.weight"
+                    | "blk.0.attn_k_norm.weight"
+            ) {
+                self.adr023_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.contains_tensor(name)
+        }
+        fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+            self.inner.tensor(name)
+        }
+    }
+
+    let recipe = Qwen3Recipe {
+        num_layers: 1,
+        hidden_dim: 8,
+        ffn_dim: 16,
+        n_heads_q: 2,
+        n_heads_kv: 2,
+        head_dim: 4,
+        vocab_size: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+    };
+    let inner = build_qwen_dense_weights(8, 16, 16, true);
+    let weights = CountingWeights {
+        inner: &inner,
+        adr023_calls: AtomicUsize::new(0),
+    };
+    let mut kv = vec![0.0_f32; 2 * 64 * 4];
+    let mut logits = vec![0.0_f32; 16];
+    let mut ctx = ExecutionContext::new(&[1, 2], 64, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step(&mut ctx, &weights)
+        .expect("cold prefill builds cache and validates ADR-023");
+    let cold_calls = weights.adr023_calls.swap(0, Ordering::Relaxed);
+    assert!(
+        cold_calls > 0,
+        "cold prefill should run ADR-023 validation once on cache miss"
+    );
+
+    ctx.prepare_decode(3).unwrap();
+    recipe
+        .decode_step(&mut ctx, &weights)
+        .expect("warm decode step succeeds");
+    let warm_calls = weights.adr023_calls.load(Ordering::Relaxed);
+    assert_eq!(
+        warm_calls, 0,
+        "warm decode must not re-run ADR-023 validation scan"
+    );
+    assert!(logits.iter().all(|v| v.is_finite()));
+}
