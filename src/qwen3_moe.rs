@@ -932,7 +932,7 @@ fn select_sigmoid_experts(
     out
 }
 
-fn select_experts_with_options(
+pub(crate) fn select_experts_with_options(
     router_logits: &[f32],
     top_k: usize,
     options: MoeOptions<'_>,
