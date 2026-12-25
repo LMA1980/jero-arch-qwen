@@ -401,7 +401,7 @@ fn project_legacy_deltanet_batch(
     clippy::too_many_arguments,
     reason = "legacy DeltaNet runner operates across spec, batch bounds, cache, scratch, KV slice, and weights"
 )]
-fn run_legacy_deltanet_batch(
+pub(crate) fn run_legacy_deltanet_batch(
     arch: &str,
     spec: DenseAttnLayerSpec,
     layer: usize,
@@ -681,7 +681,7 @@ fn project_gguf_deltanet_inputs(
     })
 }
 
-fn apply_causal_conv1d_silu(
+pub(crate) fn apply_causal_conv1d_silu(
     out: &mut [f32],
     x: &[f32],
     history: &mut [f32],
@@ -1013,7 +1013,7 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
     Ok(())
 }
 
-fn is_gguf_deltanet_layer(
+pub(crate) fn is_gguf_deltanet_layer(
     layer: usize,
     layer_cache: &QwenLayerCache,
     weights: &dyn ModelWeights,
@@ -1213,7 +1213,7 @@ fn finish_qwen35_full_attn_proj(
     clippy::too_many_arguments,
     reason = "full-attention layer runner handles interleaved [Q|gate] heads and batched GQA"
 )]
-fn run_qwen35_full_attn_batch(
+pub(crate) fn run_qwen35_full_attn_batch(
     arch: &str,
     spec: DenseAttnLayerSpec,
     layer: usize,
@@ -1403,7 +1403,10 @@ fn run_qwen35_batched_chunk(
     Ok(())
 }
 
-fn validate_qwen35_spec(arch: &str, base: &Qwen35Recipe) -> Result<DenseAttnLayerSpec, K3Error> {
+pub(crate) fn validate_qwen35_spec(
+    arch: &str,
+    base: &Qwen35Recipe,
+) -> Result<DenseAttnLayerSpec, K3Error> {
     if base.num_layers == 0
         || base.hidden_dim == 0
         || base.n_heads_q == 0
@@ -1450,7 +1453,7 @@ fn qwen35_cache_spec(
     }
 }
 
-fn execute_qwen35_prefill(
+pub(crate) fn execute_qwen35_prefill(
     arch: &'static str,
     base: &Qwen35Recipe,
     moe: Option<MoeLayerConfig>,
@@ -1523,7 +1526,7 @@ fn execute_qwen35_prefill(
     Ok(())
 }
 
-fn execute_qwen35_decode(
+pub(crate) fn execute_qwen35_decode(
     arch: &'static str,
     base: &Qwen35Recipe,
     moe: Option<MoeLayerConfig>,

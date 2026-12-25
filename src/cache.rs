@@ -11,7 +11,10 @@ use crate::common::{
 };
 use crate::deepseek2_mla::DeepSeek2MlaConfig;
 
+#[cfg(not(test))]
 const MAX_CACHED_MODELS: usize = 8;
+#[cfg(test)]
+const MAX_CACHED_MODELS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QwenCacheSpec {
@@ -320,12 +323,13 @@ fn load_layer_mla_kv_up_projs(
     }
 
     let merged_kv_b_name = format!("blk.{layer}.attn_kv_b.weight");
-    if weights.contains_tensor(&merged_kv_b_name) {
+    let hf_merged_kv_b_name = format!("model.layers.{layer}.self_attn.kv_b_proj.weight");
+    if weights.contains_tensor(&merged_kv_b_name) || weights.contains_tensor(&hf_merged_kv_b_name) {
         let row_sum = dims.qk_nope_head_dim + dims.v_head_dim;
         let kv_raw = read_required_matrix_f32(
             weights,
             &merged_kv_b_name,
-            &[],
+            &[&hf_merged_kv_b_name],
             dims.n_heads * row_sum * dims.kv_lora_rank,
             arch,
         )?;
@@ -365,26 +369,31 @@ fn load_layer_mla(
     weights: &dyn ModelWeights,
 ) -> Result<CachedMlaLayer, K3Error> {
     let q_a_norm_name = format!("blk.{layer}.attn_q_a_norm.weight");
-    let q_a_norm = if weights.contains_tensor(&q_a_norm_name) {
-        if let Some(q_rank) = dims.q_lora_rank.filter(|&rank| rank > 0) {
-            Some(Arc::from(read_required_1d_f32(
-                weights,
-                &q_a_norm_name,
-                &[],
-                q_rank,
-                arch,
-            )?))
+    let hf_q_a_norm_name = format!("model.layers.{layer}.self_attn.q_a_layernorm.weight");
+    let q_a_norm =
+        if weights.contains_tensor(&q_a_norm_name) || weights.contains_tensor(&hf_q_a_norm_name) {
+            if let Some(q_rank) = dims.q_lora_rank.filter(|&rank| rank > 0) {
+                Some(Arc::from(read_required_1d_f32(
+                    weights,
+                    &q_a_norm_name,
+                    &[&hf_q_a_norm_name],
+                    q_rank,
+                    arch,
+                )?))
+            } else {
+                let (vals, _) =
+                    read_tensor_all_f32(weights, &q_a_norm_name, &[&hf_q_a_norm_name], arch)?;
+                Some(Arc::from(vals))
+            }
         } else {
-            let (vals, _) = read_tensor_all_f32(weights, &q_a_norm_name, &[], arch)?;
-            Some(Arc::from(vals))
-        }
-    } else {
-        None
-    };
+            None
+        };
     let kv_a_norm = Arc::from(read_required_1d_f32(
         weights,
         &format!("blk.{layer}.attn_kv_a_norm.weight"),
-        &[],
+        &[&format!(
+            "model.layers.{layer}.self_attn.kv_a_layernorm.weight"
+        )],
         dims.kv_lora_rank,
         arch,
     )?);
@@ -502,10 +511,10 @@ fn load_layer_qk_norms(
         }
         None => spec.mla.is_none(),
     };
-    if !spec.use_qk_norm || !is_full_attn_layer {
+    if !spec.use_qk_norm || spec.mla.is_some() || !is_full_attn_layer {
         return Ok((None, None));
     }
-    if spec.arch == "flint"
+    if matches!(spec.arch, "flint" | "bailingmoe3" | "step35" | "clover_moe")
         && !weights.contains_tensor(&q_norm_name)
         && !weights.contains_tensor(&hf_q_norm_name)
     {
@@ -761,10 +770,26 @@ pub(crate) fn build_cached_moe_layer(
     let has_dense_ffn = weights.contains_tensor(&format!("blk.{layer}.ffn_gate.weight"))
         || weights.contains_tensor(&format!("model.layers.{layer}.mlp.gate_proj.weight"));
 
-    let fused_gu_stack = format!("blk.{layer}.ffn_gate_up_exps.weight");
-    let gate_stack = format!("blk.{layer}.ffn_gate_exps.weight");
-    let up_stack = format!("blk.{layer}.ffn_up_exps.weight");
-    let down_stack = format!("blk.{layer}.ffn_down_exps.weight");
+    let fused_gu_stack = resolve_present_name(
+        weights,
+        &format!("blk.{layer}.ffn_gate_up_exps.weight"),
+        &format!("model.layers.{layer}.mlp.experts.gate_up_proj.weight"),
+    );
+    let gate_stack = resolve_present_name(
+        weights,
+        &format!("blk.{layer}.ffn_gate_exps.weight"),
+        &format!("model.layers.{layer}.mlp.experts.gate_proj.weight"),
+    );
+    let up_stack = resolve_present_name(
+        weights,
+        &format!("blk.{layer}.ffn_up_exps.weight"),
+        &format!("model.layers.{layer}.mlp.experts.up_proj.weight"),
+    );
+    let down_stack = resolve_present_name(
+        weights,
+        &format!("blk.{layer}.ffn_down_exps.weight"),
+        &format!("model.layers.{layer}.mlp.experts.down_proj.weight"),
+    );
     let use_fused_gu = weights.contains_tensor(&fused_gu_stack)
         || (num_experts > 0
             && (weights.contains_tensor(&format!("blk.{layer}.ffn_gate_up_exps.0.weight"))
@@ -830,7 +855,7 @@ fn build_layer_cache(
     let attn_norm_name = format!("blk.{layer}.attn_norm.weight");
     let hf_attn_norm_name = format!("model.layers.{layer}.input_layernorm.weight");
     let hyper_attn_norm_name = format!("blk.{layer}.hc_attn_norm.weight");
-    let is_mtp_layer = matches!(spec.arch, "qwen35" | "qwen35moe")
+    let is_mtp_layer = matches!(spec.arch, "qwen35" | "qwen35moe" | "qwen3next")
         && (weights.contains_tensor(&format!("blk.{layer}.nextn.eh_proj.weight"))
             || weights.contains_tensor(&format!("blk.{layer}.nextn.enorm.weight")));
 
@@ -855,7 +880,10 @@ fn build_layer_cache(
         read_optional_1d(
             weights,
             &format!("blk.{layer}.exp_probs_b.bias"),
-            &[],
+            &[
+                &format!("blk.{layer}.exp_probs_b"),
+                &format!("model.layers.{layer}.mlp.gate.e_score_correction_bias"),
+            ],
             n_exp,
             arch,
         )?
@@ -878,7 +906,14 @@ fn build_layer_cache(
     )?;
 
     let mla = if let Some(dims) = spec.mla {
-        Some(load_layer_mla(arch, layer, dims, weights)?)
+        let load_mla = spec
+            .qwen35_full_interval
+            .is_none_or(|interval| interval > 0 && (layer + 1) % interval == 0);
+        if load_mla {
+            Some(load_layer_mla(arch, layer, dims, weights)?)
+        } else {
+            None
+        }
     } else {
         None
     };

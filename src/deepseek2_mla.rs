@@ -208,7 +208,12 @@ pub fn run_mla_absorbed_attention(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MLA query projection supports optional LoRA down/up projections and split rope tensors"
+)]
 fn project_mla_queries_batch(
+    arch: &str,
     recipe: &DeepSeek2Recipe,
     layer: usize,
     m: usize,
@@ -221,14 +226,19 @@ fn project_mla_queries_batch(
     let d_nope = recipe.mla.qk_nope_head_dim;
     let d_r = even_head_dim(recipe.mla.qk_rope_head_dim);
     let q_a_name = format!("blk.{layer}.attn_q_a.weight");
-    let use_q_lora =
-        recipe.mla.q_lora_rank.is_some_and(|rank| rank > 0) || weights.contains_tensor(&q_a_name);
+    let hf_q_a_name = format!("model.layers.{layer}.self_attn.q_a_proj.weight");
+    let has_q_a = weights.contains_tensor(&q_a_name) || weights.contains_tensor(&hf_q_a_name);
+    let use_q_lora = recipe.mla.q_lora_rank.is_some_and(|rank| rank > 0) || has_q_a;
 
-    if use_q_lora && weights.contains_tensor(&q_a_name) {
-        let lora_down_view = resolve_tensor(weights, &q_a_name, &[])?;
-        let lora_up_view = resolve_tensor(weights, &format!("blk.{layer}.attn_q_b.weight"), &[])?;
-        ensure_quant_supported("deepseek2", &lora_down_view)?;
-        ensure_quant_supported("deepseek2", &lora_up_view)?;
+    if use_q_lora && has_q_a {
+        let lora_down_view = resolve_tensor(weights, &q_a_name, &[&hf_q_a_name])?;
+        let lora_up_view = resolve_tensor(
+            weights,
+            &format!("blk.{layer}.attn_q_b.weight"),
+            &[&format!("model.layers.{layer}.self_attn.q_b_proj.weight")],
+        )?;
+        ensure_quant_supported(arch, &lora_down_view)?;
+        ensure_quant_supported(arch, &lora_up_view)?;
         let q_rank = recipe
             .mla
             .q_lora_rank
@@ -260,12 +270,16 @@ fn project_mla_queries_batch(
         return Ok((q_nope, q_rotary));
     }
 
-    let q_view = resolve_tensor(weights, &format!("blk.{layer}.attn_q.weight"), &[])?;
-    ensure_quant_supported("deepseek2", &q_view)?;
+    let q_view = resolve_tensor(
+        weights,
+        &format!("blk.{layer}.attn_q.weight"),
+        &[&format!("model.layers.{layer}.self_attn.q_proj.weight")],
+    )?;
+    ensure_quant_supported(arch, &q_view)?;
     let q_rope_name = format!("blk.{layer}.attn_q_rope.weight");
     if weights.contains_tensor(&q_rope_name) {
         let rotary_view = resolve_tensor(weights, &q_rope_name, &[])?;
-        ensure_quant_supported("deepseek2", &rotary_view)?;
+        ensure_quant_supported(arch, &rotary_view)?;
         let mut q_nope = vec![0.0_f32; m * n_heads * d_nope];
         let mut q_rotary = vec![0.0_f32; m * n_heads * d_r];
         matmul_prequant_any(&mut q_nope, &q_view, norm_chunk, prequant, m)?;
@@ -290,6 +304,7 @@ fn project_mla_queries_batch(
     reason = "MLA KV latent projection needs recipe dims, batch bounds, cache, scratch, and weights"
 )]
 fn project_mla_kv_latent_batch(
+    arch: &str,
     recipe: &DeepSeek2Recipe,
     layer: usize,
     m: usize,
@@ -302,8 +317,14 @@ fn project_mla_kv_latent_batch(
     let d_c = recipe.mla.kv_lora_rank;
     let d_r = even_head_dim(recipe.mla.qk_rope_head_dim);
     let latent_dim = d_c + d_r;
-    let kv_a_view = resolve_tensor(weights, &format!("blk.{layer}.attn_kv_a_mqa.weight"), &[])?;
-    ensure_quant_supported("deepseek2", &kv_a_view)?;
+    let kv_a_view = resolve_tensor(
+        weights,
+        &format!("blk.{layer}.attn_kv_a_mqa.weight"),
+        &[&format!(
+            "model.layers.{layer}.self_attn.kv_a_proj_with_mqa.weight"
+        )],
+    )?;
+    ensure_quant_supported(arch, &kv_a_view)?;
     let mut kv_compressed = vec![0.0_f32; m * latent_dim];
     matmul_prequant_any(&mut kv_compressed, &kv_a_view, norm_chunk, prequant, m)?;
 
@@ -381,6 +402,7 @@ fn run_mla_batch_token_loop(
     reason = "MLA KV+Q projection + RoPE + absorbed attention helper"
 )]
 fn run_mla_projected_attention(
+    arch: &str,
     recipe: &DeepSeek2Recipe,
     layer: usize,
     start_pos: usize,
@@ -395,6 +417,7 @@ fn run_mla_projected_attention(
     let d_r = even_head_dim(recipe.mla.qk_rope_head_dim);
     bs.prequant.begin_batch(m, hidden_dim);
     let (c_kv, k_rope) = project_mla_kv_latent_batch(
+        arch,
         recipe,
         layer,
         m,
@@ -405,6 +428,7 @@ fn run_mla_projected_attention(
         weights,
     )?;
     let (q_nope, mut q_rotary) = project_mla_queries_batch(
+        arch,
         recipe,
         layer,
         m,
@@ -431,7 +455,8 @@ fn run_mla_projected_attention(
     clippy::too_many_arguments,
     reason = "batched MLA sublayer projects KV+Q with shared input quantization and runs absorbed attention"
 )]
-fn run_deepseek2_mla_sublayer_batch(
+pub(crate) fn run_deepseek2_mla_sublayer_batch(
+    arch: &str,
     recipe: &DeepSeek2Recipe,
     layer: usize,
     start_pos: usize,
@@ -455,7 +480,7 @@ fn run_deepseek2_mla_sublayer_batch(
             latent_dim.saturating_mul(size_of::<f32>()),
             size_of_val(layer_kv),
             format!(
-                "DeepSeek2 layer KV cache length {} < latent_dim {latent_dim}",
+                "{arch} layer KV cache length {} < latent_dim {latent_dim}",
                 layer_kv.len()
             ),
         ));
@@ -467,7 +492,7 @@ fn run_deepseek2_mla_sublayer_batch(
             0,
             0,
             0,
-            "missing cached DeepSeek2 MLA layer tensors",
+            format!("missing cached {arch} MLA layer tensors"),
         )
     })?;
     norm_rows(
@@ -479,7 +504,7 @@ fn run_deepseek2_mla_sublayer_batch(
     )?;
 
     let attn_heads_all = run_mla_projected_attention(
-        recipe, layer, start_pos, m, mla_cache, bs, layer_kv, weights,
+        arch, recipe, layer, start_pos, m, mla_cache, bs, layer_kv, weights,
     )?;
 
     let o_view = resolve_tensor(
@@ -487,7 +512,7 @@ fn run_deepseek2_mla_sublayer_batch(
         &format!("blk.{layer}.attn_output.weight"),
         &[&format!("model.layers.{layer}.self_attn.o_proj.weight")],
     )?;
-    ensure_quant_supported("deepseek2", &o_view)?;
+    ensure_quant_supported(arch, &o_view)?;
     bs.prequant.begin_batch(m, n_heads * d_v);
     matmul_prequant_any(
         &mut bs.proj[..m * hidden_dim],
@@ -585,6 +610,7 @@ fn run_deepseek2_batched_chunk(
         }
         let layer_kv = &mut kv_cache[layer * layer_stride..(layer + 1) * layer_stride];
         run_deepseek2_mla_sublayer_batch(
+            "deepseek2",
             recipe,
             layer,
             start_pos,
