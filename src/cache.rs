@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use jero_core::{K3Error, ModelWeights, TensorView};
+use jero_core::{K3Error, ModelWeights, QuantType, TensorView};
 
 use crate::common::{
     even_head_dim, read_required_1d_f32, read_required_matrix_f32, resolve_tensor,
@@ -178,6 +178,7 @@ pub(crate) struct QwenLayerCache {
     pub(crate) ffn_gate_name: String,
     pub(crate) ffn_up_name: String,
     pub(crate) ffn_down_name: String,
+    pub(crate) fused_ffn_gate_up: Option<(QuantType, Vec<u8>)>,
     pub(crate) attn_norm: Arc<[f32]>,
     pub(crate) ffn_norm: Arc<[f32]>,
     pub(crate) attn_post_norm: Option<Arc<[f32]>>,
@@ -566,6 +567,7 @@ fn empty_mtp_layer_cache() -> QwenLayerCache {
         ffn_gate_name: String::new(),
         ffn_up_name: String::new(),
         ffn_down_name: String::new(),
+        fused_ffn_gate_up: None,
         attn_norm: Arc::from([]),
         ffn_norm: Arc::from([]),
         attn_post_norm: None,
@@ -845,6 +847,10 @@ pub(crate) fn build_cached_moe_layer(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "build_layer_cache resolves both GGUF and HuggingFace tensor names for Qwen variants"
+)]
 fn build_layer_cache(
     spec: QwenCacheSpec,
     layer: usize,
@@ -923,6 +929,55 @@ fn build_layer_cache(
         .map(|n_exp| build_cached_moe_layer(layer, n_exp, weights));
 
     let names = resolve_layer_proj_names(layer, weights);
+    let fused_ffn_gate_up = (|| {
+        const MAX_FUSED_BYTES: usize = 32 * 1024 * 1024;
+        if names.gate.is_empty() || names.up.is_empty() {
+            return None;
+        }
+        let gv = weights.tensor(&names.gate).ok()?;
+        let uv = weights.tensor(&names.up).ok()?;
+        let q = gv.quant();
+        if q == QuantType::F32 || q != uv.quant() || q.block_elements() == 0 {
+            return None;
+        }
+        let gs = tensor_shape_2d(&gv);
+        let us = tensor_shape_2d(&uv);
+        let g_dim = spec.hidden_dim;
+        let g_rows = if gs[0] == g_dim {
+            gs[1]
+        } else if gs[1] == g_dim {
+            gs[0]
+        } else {
+            return None;
+        };
+        let u_rows = if us[0] == g_dim {
+            us[1]
+        } else if us[1] == g_dim {
+            us[0]
+        } else {
+            return None;
+        };
+        if g_rows == 0 || g_rows != u_rows {
+            return None;
+        }
+        let gb = gv.as_bytes();
+        let ub = uv.as_bytes();
+        let total = gb.len().checked_add(ub.len())?;
+        let row_bytes = g_dim
+            .checked_div(q.block_elements())?
+            .checked_mul(q.block_bytes())?;
+        if total == 0
+            || total > MAX_FUSED_BYTES
+            || gb.len() != g_rows * row_bytes
+            || ub.len() != u_rows * row_bytes
+        {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(total);
+        buf.extend_from_slice(gb);
+        buf.extend_from_slice(ub);
+        Some((q, buf))
+    })();
 
     Ok(QwenLayerCache {
         is_mtp: false,
@@ -933,6 +988,7 @@ fn build_layer_cache(
         ffn_gate_name: names.gate,
         ffn_up_name: names.up,
         ffn_down_name: names.down,
+        fused_ffn_gate_up,
         attn_norm,
         ffn_norm,
         attn_post_norm,
