@@ -182,6 +182,256 @@ fn choose_deltanet_geometry(
     (q_dim.max(1), 1)
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[target_feature(enable = "neon")]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "NEON 4-row rectangular Gated-DeltaNet kernel reuses k_h/q_h across 4 state rows"
+)]
+unsafe fn gated_deltanet_head_step_neon(
+    s_h: &mut [f32],
+    out_h: &mut [f32],
+    q_h: &[f32],
+    k_h: &[f32],
+    v_h: &[f32],
+    decay: f32,
+    gate_beta: f32,
+    key_head_dim: usize,
+    val_head_dim: usize,
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmulq_f32, vmulq_n_f32, vst1q_f32,
+    };
+
+    let chunks = key_head_dim / 4;
+    let tail = chunks * 4;
+    let pair_end = (chunks / 2) * 8;
+    let v_decay = vdupq_n_f32(decay);
+
+    let mut kq_dot = 0.0_f32;
+    if val_head_dim >= 4 {
+        let mut kq0 = vdupq_n_f32(0.0);
+        let mut kq1 = vdupq_n_f32(0.0);
+        let mut idx = 0;
+        while idx < pair_end {
+            // SAFETY: `idx + 8 <= tail <= key_head_dim`.
+            unsafe {
+                kq0 = vfmaq_f32(
+                    kq0,
+                    vld1q_f32(k_h.as_ptr().add(idx)),
+                    vld1q_f32(q_h.as_ptr().add(idx)),
+                );
+                kq1 = vfmaq_f32(
+                    kq1,
+                    vld1q_f32(k_h.as_ptr().add(idx + 4)),
+                    vld1q_f32(q_h.as_ptr().add(idx + 4)),
+                );
+            }
+            idx += 8;
+        }
+        while idx < tail {
+            // SAFETY: `idx + 4 <= tail <= key_head_dim`.
+            unsafe {
+                kq0 = vfmaq_f32(
+                    kq0,
+                    vld1q_f32(k_h.as_ptr().add(idx)),
+                    vld1q_f32(q_h.as_ptr().add(idx)),
+                );
+            }
+            idx += 4;
+        }
+        kq_dot = vaddvq_f32(vaddq_f32(kq0, kq1));
+        for i in tail..key_head_dim {
+            kq_dot = k_h[i].mul_add(q_h[i], kq_dot);
+        }
+    }
+
+    let mut row = 0_usize;
+    while row + 4 <= val_head_dim {
+        let s0_ptr = s_h.as_mut_ptr().wrapping_add(row * key_head_dim);
+        let s1_ptr = s0_ptr.wrapping_add(key_head_dim);
+        let s2_ptr = s1_ptr.wrapping_add(key_head_dim);
+        let s3_ptr = s2_ptr.wrapping_add(key_head_dim);
+        let mut dk0 = vdupq_n_f32(0.0);
+        let mut dk1 = vdupq_n_f32(0.0);
+        let mut dk2 = vdupq_n_f32(0.0);
+        let mut dk3 = vdupq_n_f32(0.0);
+        let mut dq0 = vdupq_n_f32(0.0);
+        let mut dq1 = vdupq_n_f32(0.0);
+        let mut dq2 = vdupq_n_f32(0.0);
+        let mut dq3 = vdupq_n_f32(0.0);
+        let mut idx = 0_usize;
+        while idx < tail {
+            // SAFETY: `row + 4 <= val_head_dim` and `idx + 4 <= tail <= key_head_dim`.
+            unsafe {
+                let kv = vld1q_f32(k_h.as_ptr().add(idx));
+                let qv = vld1q_f32(q_h.as_ptr().add(idx));
+                let s0 = vld1q_f32(s0_ptr.add(idx));
+                let s1 = vld1q_f32(s1_ptr.add(idx));
+                let s2 = vld1q_f32(s2_ptr.add(idx));
+                let s3 = vld1q_f32(s3_ptr.add(idx));
+                dk0 = vfmaq_f32(dk0, s0, kv);
+                dq0 = vfmaq_f32(dq0, s0, qv);
+                dk1 = vfmaq_f32(dk1, s1, kv);
+                dq1 = vfmaq_f32(dq1, s1, qv);
+                dk2 = vfmaq_f32(dk2, s2, kv);
+                dq2 = vfmaq_f32(dq2, s2, qv);
+                dk3 = vfmaq_f32(dk3, s3, kv);
+                dq3 = vfmaq_f32(dq3, s3, qv);
+            }
+            idx += 4;
+        }
+        let mut s_dk0 = vaddvq_f32(dk0);
+        let mut s_dk1 = vaddvq_f32(dk1);
+        let mut s_dk2 = vaddvq_f32(dk2);
+        let mut s_dk3 = vaddvq_f32(dk3);
+        let mut s_dq0 = vaddvq_f32(dq0);
+        let mut s_dq1 = vaddvq_f32(dq1);
+        let mut s_dq2 = vaddvq_f32(dq2);
+        let mut s_dq3 = vaddvq_f32(dq3);
+        for i in tail..key_head_dim {
+            let kv = k_h[i];
+            let qv = q_h[i];
+            // SAFETY: `row + 4 <= val_head_dim` and `i < key_head_dim`.
+            unsafe {
+                let e0 = *s0_ptr.add(i);
+                let e1 = *s1_ptr.add(i);
+                let e2 = *s2_ptr.add(i);
+                let e3 = *s3_ptr.add(i);
+                s_dk0 = e0.mul_add(kv, s_dk0);
+                s_dq0 = e0.mul_add(qv, s_dq0);
+                s_dk1 = e1.mul_add(kv, s_dk1);
+                s_dq1 = e1.mul_add(qv, s_dq1);
+                s_dk2 = e2.mul_add(kv, s_dk2);
+                s_dq2 = e2.mul_add(qv, s_dq2);
+                s_dk3 = e3.mul_add(kv, s_dk3);
+                s_dq3 = e3.mul_add(qv, s_dq3);
+            }
+        }
+        let d0 = gate_beta * (v_h[row] - s_dk0 * decay);
+        let d1 = gate_beta * (v_h[row + 1] - s_dk1 * decay);
+        let d2 = gate_beta * (v_h[row + 2] - s_dk2 * decay);
+        let d3 = gate_beta * (v_h[row + 3] - s_dk3 * decay);
+        out_h[row] = decay.mul_add(s_dq0, d0 * kq_dot);
+        out_h[row + 1] = decay.mul_add(s_dq1, d1 * kq_dot);
+        out_h[row + 2] = decay.mul_add(s_dq2, d2 * kq_dot);
+        out_h[row + 3] = decay.mul_add(s_dq3, d3 * kq_dot);
+        let vd0 = vdupq_n_f32(d0);
+        let vd1 = vdupq_n_f32(d1);
+        let vd2 = vdupq_n_f32(d2);
+        let vd3 = vdupq_n_f32(d3);
+        idx = 0;
+        while idx < tail {
+            // SAFETY: `row + 4 <= val_head_dim` and `idx + 4 <= tail <= key_head_dim`.
+            unsafe {
+                let kv = vld1q_f32(k_h.as_ptr().add(idx));
+                let s0 = vld1q_f32(s0_ptr.add(idx));
+                let s1 = vld1q_f32(s1_ptr.add(idx));
+                let s2 = vld1q_f32(s2_ptr.add(idx));
+                let s3 = vld1q_f32(s3_ptr.add(idx));
+                vst1q_f32(s0_ptr.add(idx), vfmaq_f32(vmulq_f32(s0, v_decay), kv, vd0));
+                vst1q_f32(s1_ptr.add(idx), vfmaq_f32(vmulq_f32(s1, v_decay), kv, vd1));
+                vst1q_f32(s2_ptr.add(idx), vfmaq_f32(vmulq_f32(s2, v_decay), kv, vd2));
+                vst1q_f32(s3_ptr.add(idx), vfmaq_f32(vmulq_f32(s3, v_decay), kv, vd3));
+            }
+            idx += 4;
+        }
+        #[expect(
+            clippy::needless_range_loop,
+            reason = "updates 4 raw state row pointers at matching column offset"
+        )]
+        for i in tail..key_head_dim {
+            let kv = k_h[i];
+            // SAFETY: `row + 4 <= val_head_dim` and `i < key_head_dim`.
+            unsafe {
+                *s0_ptr.add(i) = (*s0_ptr.add(i)).mul_add(decay, d0 * kv);
+                *s1_ptr.add(i) = (*s1_ptr.add(i)).mul_add(decay, d1 * kv);
+                *s2_ptr.add(i) = (*s2_ptr.add(i)).mul_add(decay, d2 * kv);
+                *s3_ptr.add(i) = (*s3_ptr.add(i)).mul_add(decay, d3 * kv);
+            }
+        }
+        row += 4;
+    }
+
+    for (r_off, &v_row) in v_h.iter().enumerate().take(val_head_dim).skip(row) {
+        let s_row = &mut s_h[r_off * key_head_dim..(r_off + 1) * key_head_dim];
+        let mut dot_k_vec0 = vdupq_n_f32(0.0);
+        let mut dot_k_vec1 = vdupq_n_f32(0.0);
+        let mut idx = 0;
+        while idx < pair_end {
+            // SAFETY: idx + 8 <= tail <= key_head_dim == s_row.len() == k_h.len().
+            unsafe {
+                let s0 = vld1q_f32(s_row.as_ptr().add(idx));
+                let k0 = vld1q_f32(k_h.as_ptr().add(idx));
+                let s1 = vld1q_f32(s_row.as_ptr().add(idx + 4));
+                let k1 = vld1q_f32(k_h.as_ptr().add(idx + 4));
+                dot_k_vec0 = vfmaq_f32(dot_k_vec0, s0, k0);
+                dot_k_vec1 = vfmaq_f32(dot_k_vec1, s1, k1);
+            }
+            idx += 8;
+        }
+        while idx < tail {
+            // SAFETY: idx + 4 <= tail <= key_head_dim.
+            unsafe {
+                let s0 = vld1q_f32(s_row.as_ptr().add(idx));
+                let k0 = vld1q_f32(k_h.as_ptr().add(idx));
+                dot_k_vec0 = vfmaq_f32(dot_k_vec0, s0, k0);
+            }
+            idx += 4;
+        }
+        let mut dot_k = vaddvq_f32(vaddq_f32(dot_k_vec0, dot_k_vec1));
+        for i in tail..key_head_dim {
+            dot_k = s_row[i].mul_add(k_h[i], dot_k);
+        }
+
+        let delta = gate_beta * (v_row - dot_k * decay);
+        let v_delta = vdupq_n_f32(delta);
+        let mut out_vec0 = vdupq_n_f32(0.0);
+        let mut out_vec1 = vdupq_n_f32(0.0);
+        idx = 0;
+        while idx < pair_end {
+            // SAFETY: idx + 8 <= tail <= key_head_dim == s_row.len() == k_h.len() == q_h.len().
+            unsafe {
+                let s0 = vld1q_f32(s_row.as_ptr().add(idx));
+                let k0 = vld1q_f32(k_h.as_ptr().add(idx));
+                let q0 = vld1q_f32(q_h.as_ptr().add(idx));
+                let n0 = vfmaq_f32(vmulq_f32(s0, v_decay), k0, v_delta);
+                vst1q_f32(s_row.as_mut_ptr().add(idx), n0);
+                out_vec0 = vfmaq_f32(out_vec0, n0, q0);
+
+                let s1 = vld1q_f32(s_row.as_ptr().add(idx + 4));
+                let k1 = vld1q_f32(k_h.as_ptr().add(idx + 4));
+                let q1 = vld1q_f32(q_h.as_ptr().add(idx + 4));
+                let n1 = vfmaq_f32(vmulq_f32(s1, v_decay), k1, v_delta);
+                vst1q_f32(s_row.as_mut_ptr().add(idx + 4), n1);
+                out_vec1 = vfmaq_f32(out_vec1, n1, q1);
+            }
+            idx += 8;
+        }
+        while idx < tail {
+            // SAFETY: idx + 4 <= tail <= key_head_dim.
+            unsafe {
+                let s0 = vld1q_f32(s_row.as_ptr().add(idx));
+                let k0 = vld1q_f32(k_h.as_ptr().add(idx));
+                let q0 = vld1q_f32(q_h.as_ptr().add(idx));
+                let n0 = vfmaq_f32(vmulq_n_f32(s0, decay), k0, v_delta);
+                vst1q_f32(s_row.as_mut_ptr().add(idx), n0);
+                out_vec0 = vfmaq_f32(out_vec0, n0, q0);
+            }
+            idx += 4;
+        }
+        let mut out_acc = vaddvq_f32(vaddq_f32(out_vec0, out_vec1));
+        for i in tail..key_head_dim {
+            let next_val = s_row[i].mul_add(decay, delta * k_h[i]);
+            s_row[i] = next_val;
+            out_acc = next_val.mul_add(q_h[i], out_acc);
+        }
+        out_h[r_off] = out_acc;
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "single-head rectangular Gated-DeltaNet recurrence step"
@@ -197,17 +447,134 @@ fn gated_deltanet_head_step(
     key_head_dim: usize,
     val_head_dim: usize,
 ) {
-    for row in 0..val_head_dim {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: `cfg(target_feature = "neon")` guarantees NEON availability.
+        unsafe {
+            gated_deltanet_head_step_neon(
+                s_h,
+                out_h,
+                q_h,
+                k_h,
+                v_h,
+                decay,
+                gate_beta,
+                key_head_dim,
+                val_head_dim,
+            );
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    for (row, &v_row) in v_h.iter().enumerate().take(val_head_dim) {
         let s_row = &mut s_h[row * key_head_dim..(row + 1) * key_head_dim];
-        for entry in s_row.iter_mut() {
-            *entry *= decay;
+        let retrieved = crate::kernels_compat::dot_product_f32(s_row, k_h) * decay;
+        let delta = gate_beta * (v_row - retrieved);
+        let mut out_acc = 0.0_f32;
+        for ((entry, &kv), &qv) in s_row.iter_mut().zip(k_h.iter()).zip(q_h.iter()) {
+            let next_val = entry.mul_add(decay, delta * kv);
+            *entry = next_val;
+            out_acc = next_val.mul_add(qv, out_acc);
         }
-        let retrieved = crate::kernels_compat::dot_product_f32(s_row, k_h);
-        let delta = gate_beta * (v_h[row] - retrieved);
-        for (entry, &kv) in s_row.iter_mut().zip(k_h.iter()) {
-            *entry += delta * kv;
+        out_h[row] = out_acc;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "head-outer multi-step rectangular Gated-DeltaNet kernel avoids per-token Rayon barriers"
+)]
+fn gated_deltanet_seq_rect(
+    state: &mut [f32],
+    head_out_major: &mut [f32],
+    q_all: &[f32],
+    k_all: &[f32],
+    v_all: &[f32],
+    decay_all: &[f32],
+    beta_all: &[f32],
+    m: usize,
+    key_head_count: usize,
+    val_head_count: usize,
+    key_head_dim: usize,
+    val_head_dim: usize,
+) {
+    let group_size = (val_head_count / key_head_count.max(1)).max(1);
+    let head_state_len = val_head_dim * key_head_dim;
+    let key_dim = key_head_count * key_head_dim;
+    let value_dim = val_head_count * val_head_dim;
+    let head_out_stride = m * val_head_dim;
+    let kh_max = key_head_count.saturating_sub(1);
+
+    let run_head = |vh: usize, s_h: &mut [f32], h_out: &mut [f32]| {
+        let kh = (vh / group_size).min(kh_max);
+        let k_off = kh * key_head_dim;
+        let v_off = vh * val_head_dim;
+        for t in 0..m {
+            let qk_base = t * key_dim + k_off;
+            let v_base = t * value_dim + v_off;
+            let g_idx = t * val_head_count + vh;
+            gated_deltanet_head_step(
+                s_h,
+                &mut h_out[t * val_head_dim..(t + 1) * val_head_dim],
+                &q_all[qk_base..qk_base + key_head_dim],
+                &k_all[qk_base..qk_base + key_head_dim],
+                &v_all[v_base..v_base + val_head_dim],
+                decay_all[g_idx],
+                beta_all[g_idx],
+                key_head_dim,
+                val_head_dim,
+            );
         }
-        out_h[row] = crate::kernels_compat::dot_product_f32(s_row, q_h);
+    };
+
+    #[cfg(not(miri))]
+    if val_head_count >= 4
+        && head_state_len > 0
+        && val_head_dim > 0
+        && rayon::current_num_threads() > 1
+    {
+        use rayon::prelude::*;
+        #[cfg(feature = "with-kernels")]
+        {
+            let state_addr = state.as_mut_ptr() as usize;
+            let out_addr = head_out_major.as_mut_ptr() as usize;
+            let dispatched = jero_kernels_rvv::try_parallel_for_m5(val_head_count, |vh| {
+                // SAFETY: Each `vh` owns disjoint state and `head_out_major` slices.
+                let (s_h, h_out) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(
+                            (state_addr as *mut f32).add(vh * head_state_len),
+                            head_state_len,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            (out_addr as *mut f32).add(vh * head_out_stride),
+                            head_out_stride,
+                        ),
+                    )
+                };
+                run_head(vh, s_h, h_out);
+            });
+            if dispatched {
+                return;
+            }
+        }
+        state[..val_head_count * head_state_len]
+            .par_chunks_exact_mut(head_state_len)
+            .zip(
+                head_out_major[..val_head_count * head_out_stride]
+                    .par_chunks_exact_mut(head_out_stride),
+            )
+            .enumerate()
+            .for_each(|(vh, (s_h, h_out))| run_head(vh, s_h, h_out));
+        return;
+    }
+
+    for vh in 0..val_head_count {
+        run_head(
+            vh,
+            &mut state[vh * head_state_len..(vh + 1) * head_state_len],
+            &mut head_out_major[vh * head_out_stride..(vh + 1) * head_out_stride],
+        );
     }
 }
 
@@ -239,6 +606,41 @@ fn gated_deltanet_step_rect(
         && rayon::current_num_threads() > 1
     {
         use rayon::prelude::*;
+        #[cfg(feature = "with-kernels")]
+        {
+            let state_addr = state.as_mut_ptr() as usize;
+            let out_addr = out.as_mut_ptr() as usize;
+            let dispatched = jero_kernels_rvv::try_parallel_for_m5(val_head_count, |vh| {
+                let kh = (vh / group_size).min(kh_max);
+                // SAFETY: Each `vh` owns disjoint state and output head slices.
+                let (s_h, out_h) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(
+                            (state_addr as *mut f32).add(vh * head_state_len),
+                            head_state_len,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            (out_addr as *mut f32).add(vh * val_head_dim),
+                            val_head_dim,
+                        ),
+                    )
+                };
+                gated_deltanet_head_step(
+                    s_h,
+                    out_h,
+                    &q[kh * key_head_dim..(kh + 1) * key_head_dim],
+                    &k[kh * key_head_dim..(kh + 1) * key_head_dim],
+                    &v[vh * val_head_dim..(vh + 1) * val_head_dim],
+                    decay_gate[vh],
+                    beta[vh],
+                    key_head_dim,
+                    val_head_dim,
+                );
+            });
+            if dispatched {
+                return;
+            }
+        }
         state[..val_head_count * head_state_len]
             .par_chunks_exact_mut(head_state_len)
             .zip(out[..val_head_count * val_head_dim].par_chunks_exact_mut(val_head_dim))
@@ -573,18 +975,19 @@ fn infer_gguf_deltanet_geom(
     })
 }
 
-struct GgufDeltaNetInputs {
-    qkv: Vec<f32>,
-    z: Vec<f32>,
-    beta_raw: Vec<f32>,
-    alpha_raw: Vec<f32>,
+struct GgufDeltaNetInputs<'a> {
+    qkv: &'a [f32],
+    z: &'a [f32],
+    beta_raw: &'a [f32],
+    alpha_raw: &'a [f32],
 }
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "GGUF DeltaNet projection resolves merged/split schema tensors using cached names and scratch"
 )]
-fn project_gguf_deltanet_inputs(
+fn project_gguf_deltanet_inputs<'a>(
     arch: &str,
     dn: &CachedDeltaNetLayer,
     hidden_dim: usize,
@@ -592,12 +995,33 @@ fn project_gguf_deltanet_inputs(
     m: usize,
     norm_chunk: &[f32],
     prequant: &mut PreQuantBuffers,
+    combined_buf: &'a mut Vec<f32>,
+    qkv_buf: &'a mut Vec<f32>,
+    z_buf: &'a mut Vec<f32>,
+    ba_buf: &'a mut Vec<f32>,
+    beta_buf: &'a mut Vec<f32>,
+    alpha_buf: &'a mut Vec<f32>,
     weights: &dyn ModelWeights,
-) -> Result<GgufDeltaNetInputs, K3Error> {
-    let mut qkv = vec![0.0_f32; m * geom.conv_dim];
-    let mut z = vec![0.0_f32; m * geom.value_dim];
-    let mut beta_raw = vec![0.0_f32; m * geom.n_v_heads];
-    let mut alpha_raw = vec![0.0_f32; m * geom.n_v_heads];
+) -> Result<GgufDeltaNetInputs<'a>, K3Error> {
+    let qkv_len = m * geom.conv_dim;
+    let z_len = m * geom.value_dim;
+    let ba_single_len = m * geom.n_v_heads;
+    if qkv_buf.len() < qkv_len {
+        qkv_buf.resize(qkv_len, 0.0_f32);
+    }
+    if z_buf.len() < z_len {
+        z_buf.resize(z_len, 0.0_f32);
+    }
+    if beta_buf.len() < ba_single_len {
+        beta_buf.resize(ba_single_len, 0.0_f32);
+    }
+    if alpha_buf.len() < ba_single_len {
+        alpha_buf.resize(ba_single_len, 0.0_f32);
+    }
+    let qkv = &mut qkv_buf[..qkv_len];
+    let z = &mut z_buf[..z_len];
+    let beta_raw = &mut beta_buf[..ba_single_len];
+    let alpha_raw = &mut alpha_buf[..ba_single_len];
     let mut has_ba_from_ssm_in = false;
 
     prequant.begin_batch(m, hidden_dim);
@@ -615,8 +1039,12 @@ fn project_gguf_deltanet_inputs(
                 reason: format!("ssm_in out_dim={out_dim} < conv_dim+value_dim ({min_out})"),
             });
         }
-        let mut combined = vec![0.0_f32; m * out_dim];
-        matmul_prequant_any(&mut combined, &ssm_in, norm_chunk, prequant, m)?;
+        let comb_len = m * out_dim;
+        if combined_buf.len() < comb_len {
+            combined_buf.resize(comb_len, 0.0_f32);
+        }
+        let combined = &mut combined_buf[..comb_len];
+        matmul_prequant_any(combined, &ssm_in, norm_chunk, prequant, m)?;
         let has_ba = out_dim >= geom.conv_dim + geom.value_dim + 2 * geom.n_v_heads;
         for t in 0..m {
             let row = &combined[t * out_dim..(t + 1) * out_dim];
@@ -636,8 +1064,12 @@ fn project_gguf_deltanet_inputs(
         let qkvz = weights.tensor(qkvz_name)?;
         ensure_quant_supported(arch, &qkvz)?;
         let row_w = geom.conv_dim + geom.value_dim;
-        let mut combined = vec![0.0_f32; m * row_w];
-        matmul_prequant_any(&mut combined, &qkvz, norm_chunk, prequant, m)?;
+        let comb_len = m * row_w;
+        if combined_buf.len() < comb_len {
+            combined_buf.resize(comb_len, 0.0_f32);
+        }
+        let combined = &mut combined_buf[..comb_len];
+        matmul_prequant_any(combined, &qkvz, norm_chunk, prequant, m)?;
         for t in 0..m {
             let row = &combined[t * row_w..(t + 1) * row_w];
             qkv[t * geom.conv_dim..(t + 1) * geom.conv_dim].copy_from_slice(&row[..geom.conv_dim]);
@@ -648,15 +1080,38 @@ fn project_gguf_deltanet_inputs(
         let w_z = resolve_tensor(weights, &dn.attn_gate_name, &[])?;
         ensure_quant_supported(arch, &w_qkv)?;
         ensure_quant_supported(arch, &w_z)?;
-        matmul_prequant_any(&mut qkv, &w_qkv, norm_chunk, prequant, m)?;
-        matmul_prequant_any(&mut z, &w_z, norm_chunk, prequant, m)?;
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let dn_mps_ok = {
+            let mut specs = [(&w_qkv, &mut qkv[..]), (&w_z, &mut z[..])];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, hidden_dim, norm_chunk, &mut specs)
+        };
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let dn_mps_ok = false;
+        if !dn_mps_ok {
+            matmul_prequant_any(qkv, &w_qkv, norm_chunk, prequant, m)?;
+            matmul_prequant_any(z, &w_z, norm_chunk, prequant, m)?;
+        }
     }
 
     if let Some(ba_name) = &dn.ssm_ba_name {
         let w_ba = weights.tensor(ba_name)?;
         ensure_quant_supported(arch, &w_ba)?;
-        let mut ba = vec![0.0_f32; m * 2 * geom.n_v_heads];
-        matmul_prequant_any(&mut ba, &w_ba, norm_chunk, prequant, m)?;
+        let ba_len = m * 2 * geom.n_v_heads;
+        if ba_buf.len() < ba_len {
+            ba_buf.resize(ba_len, 0.0_f32);
+        }
+        let ba = &mut ba_buf[..ba_len];
+        matmul_prequant_any(ba, &w_ba, norm_chunk, prequant, m)?;
         for t in 0..m {
             let row = &ba[t * 2 * geom.n_v_heads..(t + 1) * 2 * geom.n_v_heads];
             beta_raw[t * geom.n_v_heads..(t + 1) * geom.n_v_heads]
@@ -669,8 +1124,8 @@ fn project_gguf_deltanet_inputs(
         let w_alpha = resolve_tensor(weights, &dn.ssm_alpha_name, &[])?;
         ensure_quant_supported(arch, &w_beta)?;
         ensure_quant_supported(arch, &w_alpha)?;
-        matmul_prequant_any(&mut beta_raw, &w_beta, norm_chunk, prequant, m)?;
-        matmul_prequant_any(&mut alpha_raw, &w_alpha, norm_chunk, prequant, m)?;
+        matmul_prequant_any(beta_raw, &w_beta, norm_chunk, prequant, m)?;
+        matmul_prequant_any(alpha_raw, &w_alpha, norm_chunk, prequant, m)?;
     }
 
     Ok(GgufDeltaNetInputs {
@@ -679,6 +1134,110 @@ fn project_gguf_deltanet_inputs(
         beta_raw,
         alpha_raw,
     })
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+unsafe fn exp_neg_neon(vx: core::arch::aarch64::float32x4_t) -> core::arch::aarch64::float32x4_t {
+    use core::arch::aarch64::{
+        vaddq_s32, vbslq_f32, vcgtq_f32, vcltq_f32, vcvtaq_s32_f32, vcvtq_f32_s32, vdupq_n_f32,
+        vdupq_n_s32, vfmaq_f32, vfmsq_f32, vmaxq_f32, vminq_f32, vmulq_f32, vnegq_f32,
+        vreinterpretq_f32_s32, vshlq_n_s32,
+    };
+    // SAFETY: Pure NEON polynomial approximation matching `softmax_row_inplace_neon`.
+    unsafe {
+        let raw = vnegq_f32(vx);
+        let v_min_x = vdupq_n_f32(-88.0_f32);
+        let v_max_x = vdupq_n_f32(88.0_f32);
+        let clamped = vminq_f32(vmaxq_f32(raw, v_min_x), v_max_x);
+        let v_one = vdupq_n_f32(1.0_f32);
+        let k_i = vcvtaq_s32_f32(vmulq_f32(clamped, vdupq_n_f32(core::f32::consts::LOG2_E)));
+        let k_f = vcvtq_f32_s32(k_i);
+        let rem = vfmsq_f32(
+            vfmsq_f32(clamped, k_f, vdupq_n_f32(0.693_145_75_f32)),
+            k_f,
+            vdupq_n_f32(1.428_606_8e-6_f32),
+        );
+        let mut poly = vfmaq_f32(
+            vdupq_n_f32(1.0_f32 / 120.0_f32),
+            vdupq_n_f32(1.0_f32 / 720.0_f32),
+            rem,
+        );
+        poly = vfmaq_f32(vdupq_n_f32(1.0_f32 / 24.0_f32), poly, rem);
+        poly = vfmaq_f32(vdupq_n_f32(1.0_f32 / 6.0_f32), poly, rem);
+        poly = vfmaq_f32(vdupq_n_f32(0.5_f32), poly, rem);
+        poly = vfmaq_f32(v_one, poly, rem);
+        poly = vfmaq_f32(v_one, poly, rem);
+        let pow2 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(k_i, vdupq_n_s32(127))));
+        let finite = vbslq_f32(
+            vcltq_f32(raw, v_min_x),
+            vdupq_n_f32(0.0),
+            vmulq_f32(poly, pow2),
+        );
+        vbslq_f32(vcgtq_f32(raw, v_max_x), vdupq_n_f32(f32::INFINITY), finite)
+    }
+}
+
+#[inline]
+fn silu_slice_fast(out: &mut [f32]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use core::arch::aarch64::{vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vst1q_f32};
+        let len = out.len();
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        // SAFETY: NEON mandatory on aarch64; all loads/stores stay `< len`.
+        unsafe {
+            let v_one = vdupq_n_f32(1.0_f32);
+            let p = out.as_mut_ptr();
+            while i + 4 <= len {
+                let vx = vld1q_f32(p.add(i));
+                let denom = vaddq_f32(v_one, exp_neg_neon(vx));
+                vst1q_f32(p.add(i), vdivq_f32(vx, denom));
+                i += 4;
+            }
+        }
+        for v in &mut out[i..] {
+            *v = silu_scalar(*v);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    for v in out.iter_mut() {
+        *v = silu_scalar(*v);
+    }
+}
+
+#[inline]
+fn mul_silu_slice_fast(out: &mut [f32], z: &[f32]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use core::arch::aarch64::{
+            vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+        };
+        let len = out.len().min(z.len());
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        // SAFETY: NEON mandatory on aarch64; all loads/stores stay `< len`.
+        unsafe {
+            let v_one = vdupq_n_f32(1.0_f32);
+            let po = out.as_mut_ptr();
+            let pz = z.as_ptr();
+            while i + 4 <= len {
+                let vz = vld1q_f32(pz.add(i));
+                let denom = vaddq_f32(v_one, exp_neg_neon(vz));
+                let gate = vdivq_f32(vz, denom);
+                vst1q_f32(po.add(i), vmulq_f32(vld1q_f32(po.add(i)), gate));
+                i += 4;
+            }
+        }
+        for (v, &zv) in out[i..len].iter_mut().zip(&z[i..len]) {
+            *v *= silu_scalar(zv);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    for (v, &zv) in out.iter_mut().zip(z.iter()) {
+        *v *= silu_scalar(zv);
+    }
 }
 
 pub(crate) fn apply_causal_conv1d_silu(
@@ -690,9 +1249,8 @@ pub(crate) fn apply_causal_conv1d_silu(
     d_conv: usize,
 ) {
     let Some(w) = conv_w else {
-        for (dst, &val) in out.iter_mut().zip(x.iter()) {
-            *dst = silu_scalar(val);
-        }
+        out[..conv_dim].copy_from_slice(&x[..conv_dim]);
+        silu_slice_fast(&mut out[..conv_dim]);
         return;
     };
     let hist_rows = d_conv.saturating_sub(1);
@@ -703,8 +1261,9 @@ pub(crate) fn apply_causal_conv1d_silu(
             acc += w_c[k] * history[k * conv_dim + c];
         }
         acc += w_c[d_conv - 1] * x[c];
-        out[c] = silu_scalar(acc);
+        out[c] = acc;
     }
+    silu_slice_fast(&mut out[..conv_dim]);
     if hist_rows > 0 {
         if hist_rows > 1 {
             history.copy_within(conv_dim..hist_rows * conv_dim, 0);
@@ -753,9 +1312,7 @@ fn apply_deltanet_norm_and_z_gate(
     }
     match z_gate {
         DeltaNetZGate::Silu => {
-            for (v, &zv) in out_t.iter_mut().zip(z_t.iter()) {
-                *v *= silu_scalar(zv);
-            }
+            mul_silu_slice_fast(out_t, z_t);
         }
         DeltaNetZGate::Sigmoid => {
             for (v, &zv) in out_t.iter_mut().zip(z_t.iter()) {
@@ -766,32 +1323,47 @@ fn apply_deltanet_norm_and_z_gate(
     Ok(())
 }
 
+struct DeltaNetScratch<'a> {
+    out_all: &'a mut Vec<f32>,
+    q_all: &'a mut Vec<f32>,
+    k_all: &'a mut Vec<f32>,
+    v_all: &'a mut Vec<f32>,
+    decay_all: &'a mut Vec<f32>,
+    beta_all: &'a mut Vec<f32>,
+    head_out_major: &'a mut Vec<f32>,
+    head_tmp: &'a mut Vec<f32>,
+}
+
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::needless_pass_by_value,
+    clippy::similar_names,
     reason = "sequential causal conv1d + DeltaNet recurrence loop across a prefill chunk"
 )]
 fn run_deltanet_recurrent_steps(
     geom: &GgufDeltaNetGeom,
     dn: &CachedDeltaNetLayer,
-    projected: &GgufDeltaNetInputs,
+    projected: &GgufDeltaNetInputs<'_>,
     m: usize,
     rms_eps: f32,
     z_gate: DeltaNetZGate,
     state: &mut [f32],
     conv_hist: &mut [f32],
-    head_tmp: &mut [f32],
-) -> Result<Vec<f32>, K3Error> {
-    let mut conv_out = vec![0.0_f32; geom.conv_dim];
-    let mut decay = vec![0.0_f32; geom.n_v_heads];
-    let mut beta = vec![0.0_f32; geom.n_v_heads];
-    let mut out_all = vec![0.0_f32; m * geom.value_dim];
+    dn_sc: DeltaNetScratch<'_>,
+) -> Result<(), K3Error> {
+    dn_sc.out_all.resize(m * geom.value_dim, 0.0_f32);
+    let out_all = &mut dn_sc.out_all[..m * geom.value_dim];
     #[expect(clippy::cast_precision_loss, reason = "head_k_dim fits cleanly in f32")]
     let q_scale = 1.0_f32 / (geom.head_k_dim.max(1) as f32).sqrt();
 
-    for t in 0..m {
+    if m == 1 {
+        let mut conv_out = vec![0.0_f32; geom.conv_dim];
+        let mut decay = vec![0.0_f32; geom.n_v_heads];
+        let mut beta = vec![0.0_f32; geom.n_v_heads];
         apply_causal_conv1d_silu(
             &mut conv_out,
-            &projected.qkv[t * geom.conv_dim..(t + 1) * geom.conv_dim],
+            &projected.qkv[..geom.conv_dim],
             conv_hist,
             dn.ssm_conv1d.as_deref(),
             geom.conv_dim,
@@ -805,20 +1377,18 @@ fn run_deltanet_recurrent_steps(
             *vq *= q_scale;
         }
         for vh in 0..geom.n_v_heads {
-            beta[vh] = sigmoid_f32(projected.beta_raw[t * geom.n_v_heads + vh]);
+            beta[vh] = sigmoid_f32(projected.beta_raw[vh]);
             let dt_b = dn
                 .ssm_dt_bias
                 .as_deref()
                 .and_then(|b| b.get(vh).copied())
                 .unwrap_or(0.0);
-            let g =
-                softplus_scalar(projected.alpha_raw[t * geom.n_v_heads + vh] + dt_b) * dn.ssm_a[vh];
+            let g = softplus_scalar(projected.alpha_raw[vh] + dt_b) * dn.ssm_a[vh];
             decay[vh] = g.clamp(-30.0, 2.0).exp();
         }
-        let out_t = &mut out_all[t * geom.value_dim..(t + 1) * geom.value_dim];
         gated_deltanet_step_rect(
             state,
-            out_t,
+            &mut out_all[..geom.value_dim],
             query_slice,
             key_slice,
             v_part,
@@ -830,17 +1400,259 @@ fn run_deltanet_recurrent_steps(
             geom.head_v_dim,
         );
         apply_deltanet_norm_and_z_gate(
-            out_t,
-            &projected.z[t * geom.value_dim..(t + 1) * geom.value_dim],
+            &mut out_all[..geom.value_dim],
+            &projected.z[..geom.value_dim],
             dn.ssm_norm.as_deref(),
             geom.head_v_dim,
             geom.value_dim,
             rms_eps,
             z_gate,
-            head_tmp,
+            dn_sc.head_tmp,
         )?;
+        return Ok(());
     }
-    Ok(out_all)
+
+    dn_sc.q_all.resize(m * geom.key_dim, 0.0_f32);
+    dn_sc.k_all.resize(m * geom.key_dim, 0.0_f32);
+    dn_sc.v_all.resize(m * geom.value_dim, 0.0_f32);
+    dn_sc.decay_all.resize(m * geom.n_v_heads, 0.0_f32);
+    dn_sc.beta_all.resize(m * geom.n_v_heads, 0.0_f32);
+    dn_sc.head_out_major.resize(m * geom.value_dim, 0.0_f32);
+    let q_all = &mut dn_sc.q_all[..m * geom.key_dim];
+    let k_all = &mut dn_sc.k_all[..m * geom.key_dim];
+    let v_all = &mut dn_sc.v_all[..m * geom.value_dim];
+    let decay_all = &mut dn_sc.decay_all[..m * geom.n_v_heads];
+    let beta_all = &mut dn_sc.beta_all[..m * geom.n_v_heads];
+    let head_out_major = &mut dn_sc.head_out_major[..m * geom.value_dim];
+
+    let conv_dim = geom.conv_dim;
+    let d_conv = geom.d_conv;
+    let hist_rows = d_conv.saturating_sub(1);
+    let key_dim = geom.key_dim;
+    let value_dim = geom.value_dim;
+    let n_v_heads = geom.n_v_heads;
+    let head_k_dim = geom.head_k_dim;
+    let conv_w = dn.ssm_conv1d.as_deref();
+    let qkv_in = &projected.qkv;
+    let alpha_raw = &projected.alpha_raw;
+    let beta_raw = &projected.beta_raw;
+    let dt_bias = dn.ssm_dt_bias.as_deref();
+    let ssm_a = &dn.ssm_a;
+    let hist_ro: &[f32] = conv_hist;
+
+    let q_addr = q_all.as_mut_ptr() as usize;
+    let k_addr = k_all.as_mut_ptr() as usize;
+    let v_addr = v_all.as_mut_ptr() as usize;
+    let d_addr = decay_all.as_mut_ptr() as usize;
+    let b_addr = beta_all.as_mut_ptr() as usize;
+
+    let run_conv_tok = |t: usize| {
+        // SAFETY: Every token `t` writes strictly disjoint rows of `q_all`, `k_all`, `v_all`,
+        // `decay_all`, and `beta_all`, while reading immutable `hist_ro` and `qkv_in`.
+        let (qt, kt, vt, dt, bt) = unsafe {
+            (
+                core::slice::from_raw_parts_mut((q_addr as *mut f32).add(t * key_dim), key_dim),
+                core::slice::from_raw_parts_mut((k_addr as *mut f32).add(t * key_dim), key_dim),
+                core::slice::from_raw_parts_mut((v_addr as *mut f32).add(t * value_dim), value_dim),
+                core::slice::from_raw_parts_mut((d_addr as *mut f32).add(t * n_v_heads), n_v_heads),
+                core::slice::from_raw_parts_mut((b_addr as *mut f32).add(t * n_v_heads), n_v_heads),
+            )
+        };
+        #[allow(
+            clippy::large_stack_arrays,
+            reason = "avoids per-token heap allocation for conv_dim <= 8192"
+        )]
+        let mut stack_conv = [0.0_f32; 8192];
+        let mut heap_conv: Vec<f32>;
+        let conv_out: &mut [f32] = if conv_dim <= stack_conv.len() {
+            &mut stack_conv[..conv_dim]
+        } else {
+            heap_conv = vec![0.0_f32; conv_dim];
+            &mut heap_conv[..conv_dim]
+        };
+        if let Some(w) = conv_w {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            let used_neon_d4 = if d_conv == 4 && hist_rows == 3 && conv_dim % 4 == 0 {
+                use core::arch::aarch64::{
+                    vaddq_f32, vdivq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vld4q_f32, vmulq_f32,
+                    vst1q_f32,
+                };
+                let tap_row = |tap: usize| -> &[f32] {
+                    if t + tap < hist_rows {
+                        let off = (t + tap) * conv_dim;
+                        &hist_ro[off..off + conv_dim]
+                    } else {
+                        let off = (t + tap - hist_rows) * conv_dim;
+                        &qkv_in[off..off + conv_dim]
+                    }
+                };
+                let r0 = tap_row(0);
+                let r1 = tap_row(1);
+                let r2 = tap_row(2);
+                let r3 = tap_row(3);
+                let mut c = 0_usize;
+                // SAFETY: `d_conv == 4`, `conv_dim % 4 == 0`, and all tap slices hold `conv_dim` floats.
+                unsafe {
+                    let v_one = vdupq_n_f32(1.0_f32);
+                    let wp = w.as_ptr();
+                    let p0 = r0.as_ptr();
+                    let p1 = r1.as_ptr();
+                    let p2 = r2.as_ptr();
+                    let p3 = r3.as_ptr();
+                    let dp = conv_out.as_mut_ptr();
+                    while c < conv_dim {
+                        let wt = vld4q_f32(wp.add(c * 4));
+                        let mut acc = vmulq_f32(wt.0, vld1q_f32(p0.add(c)));
+                        acc = vfmaq_f32(acc, wt.1, vld1q_f32(p1.add(c)));
+                        acc = vfmaq_f32(acc, wt.2, vld1q_f32(p2.add(c)));
+                        acc = vfmaq_f32(acc, wt.3, vld1q_f32(p3.add(c)));
+                        let sig = vdivq_f32(v_one, vaddq_f32(v_one, exp_neg_neon(acc)));
+                        vst1q_f32(dp.add(c), vmulq_f32(acc, sig));
+                        c += 4;
+                    }
+                }
+                true
+            } else {
+                false
+            };
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+            let used_neon_d4 = false;
+            if !used_neon_d4 {
+                for (c, slot) in conv_out.iter_mut().enumerate() {
+                    let w_c = &w[c * d_conv..(c + 1) * d_conv];
+                    let mut acc = 0.0_f32;
+                    for (tap, &wt) in w_c.iter().enumerate() {
+                        let src = if t + tap < hist_rows {
+                            hist_ro[(t + tap) * conv_dim + c]
+                        } else {
+                            qkv_in[(t + tap - hist_rows) * conv_dim + c]
+                        };
+                        acc += wt * src;
+                    }
+                    *slot = acc;
+                }
+                silu_slice_fast(conv_out);
+            }
+        } else {
+            conv_out.copy_from_slice(&qkv_in[t * conv_dim..(t + 1) * conv_dim]);
+            silu_slice_fast(conv_out);
+        }
+        let (qk_part, v_part) = conv_out.split_at_mut(2 * key_dim);
+        let (q_s, k_s) = qk_part.split_at_mut(key_dim);
+        l2_norm_heads_inplace(q_s, head_k_dim, rms_eps);
+        l2_norm_heads_inplace(k_s, head_k_dim, rms_eps);
+        for vq in &mut *q_s {
+            *vq *= q_scale;
+        }
+        qt.copy_from_slice(q_s);
+        kt.copy_from_slice(k_s);
+        vt.copy_from_slice(v_part);
+        for vh in 0..n_v_heads {
+            let g_idx = t * n_v_heads + vh;
+            bt[vh] = sigmoid_f32(beta_raw[g_idx]);
+            let dt_b = dt_bias.and_then(|b| b.get(vh).copied()).unwrap_or(0.0);
+            let g = softplus_scalar(alpha_raw[g_idx] + dt_b) * ssm_a[vh];
+            dt[vh] = g.clamp(-30.0, 2.0).exp();
+        }
+    };
+    #[cfg(feature = "with-kernels")]
+    let conv_parallel = m >= 16 && jero_kernels_rvv::try_parallel_for_m5(m, run_conv_tok);
+    #[cfg(not(feature = "with-kernels"))]
+    let conv_parallel = false;
+    if !conv_parallel {
+        for t in 0..m {
+            run_conv_tok(t);
+        }
+    }
+    if hist_rows > 0 {
+        if m >= hist_rows {
+            let src_off = (m - hist_rows) * conv_dim;
+            conv_hist[..hist_rows * conv_dim]
+                .copy_from_slice(&qkv_in[src_off..src_off + hist_rows * conv_dim]);
+        } else {
+            let keep = hist_rows - m;
+            conv_hist.copy_within(m * conv_dim..hist_rows * conv_dim, 0);
+            conv_hist[keep * conv_dim..hist_rows * conv_dim]
+                .copy_from_slice(&qkv_in[..m * conv_dim]);
+        }
+    }
+
+    gated_deltanet_seq_rect(
+        state,
+        head_out_major,
+        q_all,
+        k_all,
+        v_all,
+        decay_all,
+        beta_all,
+        m,
+        geom.n_k_heads,
+        geom.n_v_heads,
+        geom.head_k_dim,
+        geom.head_v_dim,
+    );
+
+    let head_out_stride = m * geom.head_v_dim;
+    let out_addr = out_all.as_mut_ptr() as usize;
+    let head_v_dim = geom.head_v_dim;
+    let ssm_norm = dn.ssm_norm.as_deref();
+    let z_all = &projected.z;
+    let norm_err = core::sync::atomic::AtomicBool::new(false);
+    let run_out_tok = |t: usize| {
+        if norm_err.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // SAFETY: Every `t` writes a strictly disjoint `[t * value_dim .. (t + 1) * value_dim]` slice.
+        let out_t = unsafe {
+            core::slice::from_raw_parts_mut((out_addr as *mut f32).add(t * value_dim), value_dim)
+        };
+        for vh in 0..n_v_heads {
+            let src = vh * head_out_stride + t * head_v_dim;
+            let dst = vh * head_v_dim;
+            out_t[dst..dst + head_v_dim].copy_from_slice(&head_out_major[src..src + head_v_dim]);
+        }
+        let mut stack_tmp = [0.0_f32; 256];
+        let mut heap_tmp: Vec<f32>;
+        let htmp: &mut [f32] = if head_v_dim <= stack_tmp.len() {
+            &mut stack_tmp[..head_v_dim]
+        } else {
+            heap_tmp = vec![0.0_f32; head_v_dim];
+            &mut heap_tmp[..head_v_dim]
+        };
+        if apply_deltanet_norm_and_z_gate(
+            out_t,
+            &z_all[t * value_dim..(t + 1) * value_dim],
+            ssm_norm,
+            head_v_dim,
+            value_dim,
+            rms_eps,
+            z_gate,
+            htmp,
+        )
+        .is_err()
+        {
+            norm_err.store(true, core::sync::atomic::Ordering::Release);
+        }
+    };
+    #[cfg(feature = "with-kernels")]
+    let out_parallel = m >= 16 && jero_kernels_rvv::try_parallel_for_m5(m, run_out_tok);
+    #[cfg(not(feature = "with-kernels"))]
+    let out_parallel = false;
+    if !out_parallel {
+        for t in 0..m {
+            run_out_tok(t);
+        }
+    }
+    if norm_err.load(core::sync::atomic::Ordering::Acquire) {
+        return Err(bounds_err(
+            "ssm_norm",
+            0,
+            head_v_dim,
+            head_v_dim,
+            "deltanet norm or gate failed",
+        ));
+    }
+    Ok(())
 }
 
 #[expect(
@@ -949,6 +1761,12 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
         m,
         &bs.norm[..m * hidden_dim],
         &mut bs.prequant,
+        &mut bs.dn_combined,
+        &mut bs.dn_qkv,
+        &mut bs.dn_z,
+        &mut bs.dn_ba,
+        &mut bs.dn_beta_raw,
+        &mut bs.dn_alpha_raw,
         weights,
     )?;
 
@@ -959,7 +1777,7 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
         bs.head_tmp.resize(geom.head_v_dim, 0.0_f32);
     }
 
-    let out_all = if layer_kv.len() >= total_needed {
+    if layer_kv.len() >= total_needed {
         if start_pos == 0 {
             layer_kv[..total_needed].fill(0.0);
         }
@@ -973,13 +1791,22 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
             z_gate,
             state,
             conv_hist,
-            &mut bs.head_tmp,
-        )?
+            DeltaNetScratch {
+                out_all: &mut bs.dn_out_all,
+                q_all: &mut bs.dn_q_all,
+                k_all: &mut bs.dn_k_all,
+                v_all: &mut bs.dn_v_all,
+                decay_all: &mut bs.dn_decay_all,
+                beta_all: &mut bs.dn_beta_all,
+                head_out_major: &mut bs.dn_head_out_major,
+                head_tmp: &mut bs.head_tmp,
+            },
+        )?;
     } else {
         let fallback_key = (layer_kv.as_ptr() as usize, layer_kv.len(), layer);
         let mut owned_fallback = take_fallback_deltanet_buf(fallback_key, total_needed, start_pos);
         let (state, conv_hist) = owned_fallback[..total_needed].split_at_mut(full_state_len);
-        let out = run_deltanet_recurrent_steps(
+        run_deltanet_recurrent_steps(
             &geom,
             dn,
             &projected,
@@ -988,19 +1815,27 @@ pub(crate) fn run_gguf_deltanet_prenormed_batch(
             z_gate,
             state,
             conv_hist,
-            &mut bs.head_tmp,
+            DeltaNetScratch {
+                out_all: &mut bs.dn_out_all,
+                q_all: &mut bs.dn_q_all,
+                k_all: &mut bs.dn_k_all,
+                v_all: &mut bs.dn_v_all,
+                decay_all: &mut bs.dn_decay_all,
+                beta_all: &mut bs.dn_beta_all,
+                head_out_major: &mut bs.dn_head_out_major,
+                head_tmp: &mut bs.head_tmp,
+            },
         )?;
         let copy_n = layer_kv.len().min(state.len());
         layer_kv[..copy_n].copy_from_slice(&state[..copy_n]);
         store_fallback_deltanet_buf(fallback_key, owned_fallback);
-        out
-    };
+    }
 
     bs.prequant.begin_batch(m, geom.value_dim);
     matmul_prequant_any(
         &mut bs.proj[..m * hidden_dim],
         &ssm_out,
-        &out_all,
+        &bs.dn_out_all[..m * geom.value_dim],
         &mut bs.prequant,
         m,
     )?;
@@ -1039,37 +1874,38 @@ fn project_fused_qkv_for_full_attn(
     gated_q: bool,
     bs: &mut QwenBatchScratch,
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+) -> Result<(), K3Error> {
     let head_d_even = even_head_dim(spec.head_dim);
     let q_dim = spec.n_heads_q * head_d_even;
     let kv_dim = spec.n_heads_kv * head_d_even;
     let q_proj_dim = if gated_q { 2 * q_dim } else { q_dim };
     let hidden_dim = spec.hidden_dim;
-    let mut gate = if gated_q {
-        vec![0.0_f32; m * q_dim]
-    } else {
-        Vec::new()
-    };
+    if gated_q && bs.full_q_gate.len() < m * q_dim {
+        bs.full_q_gate.resize(m * q_dim, 0.0_f32);
+    }
 
     let qkv_view = resolve_tensor(weights, &format!("blk.{layer}.attn_qkv.weight"), &[])?;
     ensure_quant_supported(arch, &qkv_view)?;
     let row_w = q_proj_dim + 2 * kv_dim;
-    let mut qkv = vec![0.0_f32; m * row_w];
+    let comb_len = m * row_w;
+    if bs.full_q_combined.len() < comb_len {
+        bs.full_q_combined.resize(comb_len, 0.0_f32);
+    }
     matmul_prequant_any(
-        &mut qkv,
+        &mut bs.full_q_combined[..comb_len],
         &qkv_view,
         &bs.norm[..m * hidden_dim],
         &mut bs.prequant,
         m,
     )?;
     for t in 0..m {
-        let row = &qkv[t * row_w..(t + 1) * row_w];
+        let row = &bs.full_q_combined[t * row_w..(t + 1) * row_w];
         if gated_q {
             for h in 0..spec.n_heads_q {
                 let pair = &row[h * 2 * head_d_even..(h + 1) * 2 * head_d_even];
                 let dst = (t * spec.n_heads_q + h) * head_d_even;
                 bs.q[dst..dst + head_d_even].copy_from_slice(&pair[..head_d_even]);
-                gate[dst..dst + head_d_even].copy_from_slice(&pair[head_d_even..]);
+                bs.full_q_gate[dst..dst + head_d_even].copy_from_slice(&pair[head_d_even..]);
             }
         } else {
             bs.q[t * q_dim..(t + 1) * q_dim].copy_from_slice(&row[..q_dim]);
@@ -1077,11 +1913,12 @@ fn project_fused_qkv_for_full_attn(
         bs.k[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_proj_dim..q_proj_dim + kv_dim]);
         bs.v[t * kv_dim..(t + 1) * kv_dim].copy_from_slice(&row[q_proj_dim + kv_dim..]);
     }
-    Ok(gate)
+    Ok(())
 }
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "QKV+gate projection helper for Qwen3.5 full-attention layers"
 )]
 fn project_qwen35_full_qkv_gate(
@@ -1093,7 +1930,7 @@ fn project_qwen35_full_qkv_gate(
     gated_q: bool,
     bs: &mut QwenBatchScratch,
     weights: &dyn ModelWeights,
-) -> Result<Vec<f32>, K3Error> {
+) -> Result<(), K3Error> {
     if !has_split_q {
         return project_fused_qkv_for_full_attn(arch, spec, layer, m, gated_q, bs, weights);
     }
@@ -1101,11 +1938,9 @@ fn project_qwen35_full_qkv_gate(
     let q_dim = spec.n_heads_q * head_d_even;
     let kv_dim = spec.n_heads_kv * head_d_even;
     let hidden_dim = spec.hidden_dim;
-    let mut gate = if gated_q {
-        vec![0.0_f32; m * q_dim]
-    } else {
-        Vec::new()
-    };
+    if gated_q && bs.full_q_gate.len() < m * q_dim {
+        bs.full_q_gate.resize(m * q_dim, 0.0_f32);
+    }
 
     let q_view = resolve_tensor(
         weights,
@@ -1126,63 +1961,159 @@ fn project_qwen35_full_qkv_gate(
         ensure_quant_supported(arch, v)?;
     }
     if gated_q {
-        let mut q_full = vec![0.0_f32; m * 2 * q_dim];
-        matmul_prequant_any(
-            &mut q_full,
-            &q_view,
-            &bs.norm[..m * hidden_dim],
-            &mut bs.prequant,
-            m,
-        )?;
-        for (head_idx, pair) in q_full.chunks_exact(2 * head_d_even).enumerate() {
+        let q_full_len = m * 2 * q_dim;
+        if bs.full_q_combined.len() < q_full_len {
+            bs.full_q_combined.resize(q_full_len, 0.0_f32);
+        }
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let qkv_mps_ok = {
+            let mut specs = [
+                (&q_view, &mut bs.full_q_combined[..q_full_len]),
+                (&k_view, &mut bs.k[..m * kv_dim]),
+                (&v_view, &mut bs.v[..m * kv_dim]),
+            ];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(
+                m,
+                hidden_dim,
+                &bs.norm[..m * hidden_dim],
+                &mut specs,
+            )
+        };
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let qkv_mps_ok = false;
+        if !qkv_mps_ok {
+            matmul_prequant_any(
+                &mut bs.full_q_combined[..q_full_len],
+                &q_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+            matmul_prequant_any(
+                &mut bs.k[..m * kv_dim],
+                &k_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+            matmul_prequant_any(
+                &mut bs.v[..m * kv_dim],
+                &v_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+        }
+        for (head_idx, pair) in bs.full_q_combined[..q_full_len]
+            .chunks_exact(2 * head_d_even)
+            .enumerate()
+        {
             let dst_start = head_idx * head_d_even;
             bs.q[dst_start..dst_start + head_d_even].copy_from_slice(&pair[..head_d_even]);
-            gate[dst_start..dst_start + head_d_even].copy_from_slice(&pair[head_d_even..]);
+            bs.full_q_gate[dst_start..dst_start + head_d_even]
+                .copy_from_slice(&pair[head_d_even..]);
         }
     } else {
-        matmul_prequant_any(
-            &mut bs.q[..m * q_dim],
-            &q_view,
-            &bs.norm[..m * hidden_dim],
-            &mut bs.prequant,
-            m,
-        )?;
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let qkv_mps_ok = {
+            let mut specs = [
+                (&q_view, &mut bs.q[..m * q_dim]),
+                (&k_view, &mut bs.k[..m * kv_dim]),
+                (&v_view, &mut bs.v[..m * kv_dim]),
+            ];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(
+                m,
+                hidden_dim,
+                &bs.norm[..m * hidden_dim],
+                &mut specs,
+            )
+        };
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let qkv_mps_ok = false;
+        if !qkv_mps_ok {
+            matmul_prequant_any(
+                &mut bs.q[..m * q_dim],
+                &q_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+            matmul_prequant_any(
+                &mut bs.k[..m * kv_dim],
+                &k_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+            matmul_prequant_any(
+                &mut bs.v[..m * kv_dim],
+                &v_view,
+                &bs.norm[..m * hidden_dim],
+                &mut bs.prequant,
+                m,
+            )?;
+        }
     }
-    matmul_prequant_any(
-        &mut bs.k[..m * kv_dim],
-        &k_view,
-        &bs.norm[..m * hidden_dim],
-        &mut bs.prequant,
-        m,
-    )?;
-    matmul_prequant_any(
-        &mut bs.v[..m * kv_dim],
-        &v_view,
-        &bs.norm[..m * hidden_dim],
-        &mut bs.prequant,
-        m,
-    )?;
-    Ok(gate)
+    Ok(())
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "full-attention output projection applies optional gate and residual via batch scratch"
-)]
 fn finish_qwen35_full_attn_proj(
     arch: &str,
     spec: DenseAttnLayerSpec,
     layer: usize,
     m: usize,
     gated_q: bool,
-    gate: &[f32],
     bs: &mut QwenBatchScratch,
     weights: &dyn ModelWeights,
 ) -> Result<(), K3Error> {
     let hidden_dim = spec.hidden_dim;
     let q_dim = spec.n_heads_q * even_head_dim(spec.head_dim);
     if gated_q {
-        for (dst, &g) in bs.attn_out[..m * q_dim].iter_mut().zip(gate.iter()) {
+        let len = m * q_dim;
+        let out = &mut bs.attn_out[..len];
+        let gate = &bs.full_q_gate[..len];
+        #[allow(unused_mut)]
+        let mut i = 0_usize;
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vaddq_f32, vdivq_f32, vdupq_n_f32, vld1q_f32, vmulq_f32, vst1q_f32,
+            };
+            // SAFETY: NEON is guaranteed on aarch64; loads/stores stay `< len`.
+            unsafe {
+                let v_one = vdupq_n_f32(1.0_f32);
+                let po = out.as_mut_ptr();
+                let pg = gate.as_ptr();
+                while i + 4 <= len {
+                    let g = vld1q_f32(pg.add(i));
+                    let sig = vdivq_f32(v_one, vaddq_f32(v_one, exp_neg_neon(g)));
+                    let v = vmulq_f32(vld1q_f32(po.add(i)), sig);
+                    vst1q_f32(po.add(i), v);
+                    i += 4;
+                }
+            }
+        }
+        for (dst, &g) in out[i..].iter_mut().zip(gate[i..].iter()) {
             *dst *= sigmoid_f32(g);
         }
     }
@@ -1263,8 +2194,7 @@ pub(crate) fn run_qwen35_full_attn_batch(
         spec.rms_eps,
     )?;
     bs.prequant.begin_batch(m, hidden_dim);
-    let gate =
-        project_qwen35_full_qkv_gate(arch, spec, layer, m, has_split_q, gated_q, bs, weights)?;
+    project_qwen35_full_qkv_gate(arch, spec, layer, m, has_split_q, gated_q, bs, weights)?;
 
     if let (Some(qw), Some(kw)) = (&layer_cache.q_norm, &layer_cache.k_norm) {
         apply_per_head_rmsnorm_into(
@@ -1313,7 +2243,7 @@ pub(crate) fn run_qwen35_full_attn_batch(
         None,
         &mut bs.scores_scratch,
     )?;
-    finish_qwen35_full_attn_proj(arch, spec, layer, m, gated_q, &gate, bs, weights)
+    finish_qwen35_full_attn_proj(arch, spec, layer, m, gated_q, bs, weights)
 }
 
 #[expect(

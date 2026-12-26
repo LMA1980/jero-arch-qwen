@@ -1290,7 +1290,7 @@ pub fn run_dense_swiglu_ffn(
     )
 }
 
-pub(crate) const PREFILL_CHUNK_TOKENS: usize = 64;
+pub(crate) const PREFILL_CHUNK_TOKENS: usize = 512;
 
 pub(crate) struct QwenDecodeScratch {
     pub(crate) hidden: Vec<f32>,
@@ -1436,6 +1436,22 @@ pub(crate) struct QwenBatchScratch {
     pub(crate) rope_inv_freq: Vec<f32>,
     pub(crate) rope_cos: Vec<f32>,
     pub(crate) rope_sin: Vec<f32>,
+    pub(crate) fused_gu: Vec<f32>,
+    pub(crate) dn_out_all: Vec<f32>,
+    pub(crate) dn_q_all: Vec<f32>,
+    pub(crate) dn_k_all: Vec<f32>,
+    pub(crate) dn_v_all: Vec<f32>,
+    pub(crate) dn_decay_all: Vec<f32>,
+    pub(crate) dn_beta_all: Vec<f32>,
+    pub(crate) dn_head_out_major: Vec<f32>,
+    pub(crate) dn_combined: Vec<f32>,
+    pub(crate) dn_qkv: Vec<f32>,
+    pub(crate) dn_z: Vec<f32>,
+    pub(crate) dn_ba: Vec<f32>,
+    pub(crate) dn_beta_raw: Vec<f32>,
+    pub(crate) dn_alpha_raw: Vec<f32>,
+    pub(crate) full_q_combined: Vec<f32>,
+    pub(crate) full_q_gate: Vec<f32>,
 }
 
 impl QwenBatchScratch {
@@ -1462,6 +1478,22 @@ impl QwenBatchScratch {
             rope_inv_freq: Vec::new(),
             rope_cos: Vec::new(),
             rope_sin: Vec::new(),
+            fused_gu: Vec::new(),
+            dn_out_all: Vec::new(),
+            dn_q_all: Vec::new(),
+            dn_k_all: Vec::new(),
+            dn_v_all: Vec::new(),
+            dn_decay_all: Vec::new(),
+            dn_beta_all: Vec::new(),
+            dn_head_out_major: Vec::new(),
+            dn_combined: Vec::new(),
+            dn_qkv: Vec::new(),
+            dn_z: Vec::new(),
+            dn_ba: Vec::new(),
+            dn_beta_raw: Vec::new(),
+            dn_alpha_raw: Vec::new(),
+            full_q_combined: Vec::new(),
+            full_q_gate: Vec::new(),
         }
     }
 
@@ -1716,6 +1748,10 @@ pub(crate) fn run_gqa_causal_batched(
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "projects cached QKV tensors with optional bias, fusion, and Q8_0 streaming"
+)]
 fn project_cached_qkv(
     arch: &str,
     spec: DenseAttnLayerSpec,
@@ -1786,6 +1822,83 @@ fn project_cached_qkv(
             arch,
         )?
     };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    {
+        let q = q_view.quant();
+        let is_q8_0_grp = matches!(q, QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0)
+            && k_view.quant() == q
+            && v_view.quant() == q;
+        let is_q8k_grp = matches!(q, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+            && matches!(
+                k_view.quant(),
+                QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K
+            )
+            && matches!(
+                v_view.quant(),
+                QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K
+            );
+        if is_q8_0_grp
+            && q_view.shape() == [hidden_dim, q_dim]
+            && k_view.shape() == [hidden_dim, kv_dim]
+            && v_view.shape() == [hidden_dim, kv_dim]
+            && hidden_dim % 32 == 0
+        {
+            let n_blk = hidden_dim / 32;
+            let mut q8_stack = [jero_kernels_rvv::BlockQ8_0::ZERO; 128];
+            let mut q8_heap: Vec<jero_kernels_rvv::BlockQ8_0>;
+            let q8_slice: &mut [jero_kernels_rvv::BlockQ8_0] = if n_blk <= 128 {
+                &mut q8_stack[..n_blk]
+            } else {
+                q8_heap = vec![jero_kernels_rvv::BlockQ8_0::ZERO; n_blk];
+                &mut q8_heap
+            };
+            jero_kernels_rvv::quantize_row_q8_0_f32(&scratch.norm_hidden, q8_slice)?;
+            let mut specs = [
+                (&mut scratch.q[..q_dim], q_view.as_bytes(), q_dim),
+                (&mut scratch.k[..kv_dim], k_view.as_bytes(), kv_dim),
+                (&mut scratch.v[..kv_dim], v_view.as_bytes(), kv_dim),
+            ];
+            return jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, q, q8_slice);
+        }
+        if is_q8k_grp
+            && q_view.shape() == [hidden_dim, q_dim]
+            && k_view.shape() == [hidden_dim, kv_dim]
+            && v_view.shape() == [hidden_dim, kv_dim]
+            && hidden_dim % 256 == 0
+        {
+            let n_blk = hidden_dim / 256;
+            let mut q8k_stack = [jero_kernels_rvv::BlockQ8K::ZERO; 32];
+            let mut q8k_heap: Vec<jero_kernels_rvv::BlockQ8K>;
+            let q8k_slice: &mut [jero_kernels_rvv::BlockQ8K] = if n_blk <= 32 {
+                &mut q8k_stack[..n_blk]
+            } else {
+                q8k_heap = vec![jero_kernels_rvv::BlockQ8K::ZERO; n_blk];
+                &mut q8k_heap
+            };
+            jero_kernels_rvv::quantize_row_q8_k(&scratch.norm_hidden, q8k_slice)?;
+            let mut specs = [
+                (&mut scratch.q[..q_dim], q_view.as_bytes(), q_dim, q),
+                (
+                    &mut scratch.k[..kv_dim],
+                    k_view.as_bytes(),
+                    kv_dim,
+                    k_view.quant(),
+                ),
+                (
+                    &mut scratch.v[..kv_dim],
+                    v_view.as_bytes(),
+                    kv_dim,
+                    v_view.quant(),
+                ),
+            ];
+            return jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, q8k_slice);
+        }
+    }
     scratch.prequant.begin_batch(1, hidden_dim);
     matvec_prequant_any(
         &mut scratch.q,
@@ -1918,6 +2031,10 @@ pub(crate) fn run_dense_attention_sublayer_cached(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes cached dense SwiGLU FFN with MPS and Q8_0/Q4_K dispatch paths"
+)]
 pub(crate) fn run_dense_swiglu_ffn_cached(
     layer: usize,
     hidden_dim: usize,
@@ -1983,20 +2100,90 @@ pub(crate) fn run_dense_swiglu_ffn_cached(
             "qwen",
         )?
     };
-    scratch.prequant.begin_batch(1, hidden_dim);
-    matvec_prequant_any(
-        &mut scratch.gate,
-        &gate_view,
-        &scratch.norm_hidden,
-        &mut scratch.prequant,
-    )?;
-    matvec_prequant_any(
-        &mut scratch.up,
-        &up_view,
-        &scratch.norm_hidden,
-        &mut scratch.prequant,
-    )?;
-    swiglu(&mut scratch.act, &scratch.gate, &scratch.up)?;
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    let gu_done = {
+        let gq = gate_view.quant();
+        let uq = up_view.quant();
+        if matches!(gq, QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0)
+            && uq == gq
+            && gate_view.shape() == [hidden_dim, ffn_dim]
+            && up_view.shape() == [hidden_dim, ffn_dim]
+            && hidden_dim % 32 == 0
+        {
+            let n_blk = hidden_dim / 32;
+            let mut q8_stack = [jero_kernels_rvv::BlockQ8_0::ZERO; 128];
+            let mut q8_heap: Vec<jero_kernels_rvv::BlockQ8_0>;
+            let q8_slice: &mut [jero_kernels_rvv::BlockQ8_0] = if n_blk <= 128 {
+                &mut q8_stack[..n_blk]
+            } else {
+                q8_heap = vec![jero_kernels_rvv::BlockQ8_0::ZERO; n_blk];
+                &mut q8_heap
+            };
+            jero_kernels_rvv::quantize_row_q8_0_f32(&scratch.norm_hidden, q8_slice)?;
+            let mut specs = [
+                (&mut scratch.gate[..ffn_dim], gate_view.as_bytes(), ffn_dim),
+                (&mut scratch.up[..ffn_dim], up_view.as_bytes(), ffn_dim),
+            ];
+            jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, gq, q8_slice)?;
+            swiglu(&mut scratch.act, &scratch.gate, &scratch.up)?;
+            true
+        } else if matches!(gq, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+            && uq == gq
+            && gate_view.shape() == [hidden_dim, ffn_dim]
+            && up_view.shape() == [hidden_dim, ffn_dim]
+            && hidden_dim % 256 == 0
+        {
+            let n_blk = hidden_dim / 256;
+            let mut q8k_stack = [jero_kernels_rvv::BlockQ8K::ZERO; 32];
+            let mut q8k_heap: Vec<jero_kernels_rvv::BlockQ8K>;
+            let q8k_slice: &mut [jero_kernels_rvv::BlockQ8K] = if n_blk <= 32 {
+                &mut q8k_stack[..n_blk]
+            } else {
+                q8k_heap = vec![jero_kernels_rvv::BlockQ8K::ZERO; n_blk];
+                &mut q8k_heap
+            };
+            jero_kernels_rvv::quantize_row_q8_k(&scratch.norm_hidden, q8k_slice)?;
+            jero_kernels_rvv::gemv_swiglu_pair_q8k(
+                &mut scratch.act[..ffn_dim],
+                gate_view.as_bytes(),
+                up_view.as_bytes(),
+                ffn_dim,
+                gq,
+                q8k_slice,
+            )?;
+            true
+        } else {
+            false
+        }
+    };
+    #[cfg(not(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    )))]
+    let gu_done = false;
+    if !gu_done {
+        scratch.prequant.begin_batch(1, hidden_dim);
+        matvec_prequant_any(
+            &mut scratch.gate,
+            &gate_view,
+            &scratch.norm_hidden,
+            &mut scratch.prequant,
+        )?;
+        matvec_prequant_any(
+            &mut scratch.up,
+            &up_view,
+            &scratch.norm_hidden,
+            &mut scratch.prequant,
+        )?;
+        swiglu(&mut scratch.act, &scratch.gate, &scratch.up)?;
+    }
     scratch.prequant.begin_batch(1, ffn_dim);
     matvec_prequant_any(
         &mut scratch.ffn_out,
@@ -2082,9 +2269,28 @@ fn project_batched_qkv_and_norm(
         )?
     };
     bs.prequant.begin_batch(m, hidden_dim);
-    matmul_prequant_any(q, &q_view, norm, &mut bs.prequant, m)?;
-    matmul_prequant_any(k, &k_view, norm, &mut bs.prequant, m)?;
-    matmul_prequant_any(v, &v_view, norm, &mut bs.prequant, m)?;
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    let qkv_mps_ok = {
+        let mut specs = [(&q_view, &mut *q), (&k_view, &mut *k), (&v_view, &mut *v)];
+        jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, hidden_dim, norm, &mut specs)
+    };
+    #[cfg(not(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    )))]
+    let qkv_mps_ok = false;
+    if !qkv_mps_ok {
+        matmul_prequant_any(q, &q_view, norm, &mut bs.prequant, m)?;
+        matmul_prequant_any(k, &k_view, norm, &mut bs.prequant, m)?;
+        matmul_prequant_any(v, &v_view, norm, &mut bs.prequant, m)?;
+    }
 
     if spec.use_qkv_bias {
         add_cached_bias(q, layer_cache.q_bias.as_deref(), q_dim);
@@ -2199,6 +2405,10 @@ pub(crate) fn run_batched_dense_attention_layer(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "executes batched dense SwiGLU layer with MPS and CPU fallback paths"
+)]
 pub(crate) fn run_batched_dense_swiglu_layer(
     spec: DenseAttnLayerSpec,
     layer: usize,
@@ -2281,9 +2491,64 @@ pub(crate) fn run_batched_dense_swiglu_layer(
             "qwen",
         )?
     };
+    #[cfg(all(
+        feature = "with-kernels",
+        target_os = "macos",
+        target_arch = "aarch64",
+        not(miri)
+    ))]
+    if jero_kernels_rvv::try_mps_swiglu_ffn_nt(
+        m, hidden_dim, ffn_dim, norm, &gate_view, &up_view, &down_view, proj,
+    ) {
+        for (h, &r) in hidden.iter_mut().zip(proj.iter()) {
+            *h += r;
+        }
+        return Ok(());
+    }
     bs.prequant.begin_batch(m, hidden_dim);
-    matmul_prequant_any(gate, &gate_view, norm, &mut bs.prequant, m)?;
-    matmul_prequant_any(up, &up_view, norm, &mut bs.prequant, m)?;
+    let mut fused_ran = false;
+    if m >= 8
+        && let Some((fq, ref fbytes)) = layer_cache.fused_ffn_gate_up
+    {
+        let gu_rows = 2 * ffn_dim;
+        let total = m * gu_rows;
+        if bs.fused_gu.len() < total {
+            bs.fused_gu.resize(total, 0.0_f32);
+        }
+        let shape = [hidden_dim, gu_rows];
+        if let Ok(fv) = TensorView::from_bytes("ffn_gate_up.fused", fq, &shape, 0, fbytes) {
+            matmul_prequant_any(&mut bs.fused_gu[..total], &fv, norm, &mut bs.prequant, m)?;
+            for t in 0..m {
+                let row = &bs.fused_gu[t * gu_rows..(t + 1) * gu_rows];
+                gate[t * ffn_dim..(t + 1) * ffn_dim].copy_from_slice(&row[..ffn_dim]);
+                up[t * ffn_dim..(t + 1) * ffn_dim].copy_from_slice(&row[ffn_dim..gu_rows]);
+            }
+            fused_ran = true;
+        }
+    }
+    if !fused_ran {
+        #[cfg(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        ))]
+        let gu_mps_ok = {
+            let mut specs = [(&gate_view, &mut *gate), (&up_view, &mut *up)];
+            jero_kernels_rvv::try_mps_gemm_quant_group_nt(m, hidden_dim, norm, &mut specs)
+        };
+        #[cfg(not(all(
+            feature = "with-kernels",
+            target_os = "macos",
+            target_arch = "aarch64",
+            not(miri)
+        )))]
+        let gu_mps_ok = false;
+        if !gu_mps_ok {
+            matmul_prequant_any(gate, &gate_view, norm, &mut bs.prequant, m)?;
+            matmul_prequant_any(up, &up_view, norm, &mut bs.prequant, m)?;
+        }
+    }
     swiglu(act, gate, up)?;
     bs.prequant.begin_batch(m, ffn_dim);
     matmul_prequant_any(proj, &down_view, act, &mut bs.prequant, m)?;
